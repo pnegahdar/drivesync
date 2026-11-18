@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -91,7 +94,74 @@ func (r *Replica) download(ctx context.Context, row Row) (io.ReadCloser, error) 
 }
 
 // No authority transport, headers, cookies, or credentials enter this client.
-var blobHTTP = &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}
+// The authority chooses the URLs it fetches, so it follows no redirects, uses
+// no proxy, and connects only to public addresses over HTTPS: a URL naming
+// this computer, its network, or a cloud metadata service fails, and the
+// download takes the authority's own path instead.
+var blobHTTP = newBlobHTTP(false)
+
+// allowLocalBlobURLs lets tests serve blobs over plain HTTP on loopback.
+var allowLocalBlobURLs = false
+
+// AllowLocalBlobURLs lets direct downloads reach loopback over plain HTTP, for
+// tests whose blob host is an httptest server. Call it before any replica runs.
+func AllowLocalBlobURLs() {
+	allowLocalBlobURLs = true
+	blobHTTP = newBlobHTTP(true)
+}
+
+func newBlobHTTP(allowLocal bool) *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
+		host, _, e := net.SplitHostPort(address)
+		if e != nil {
+			return e
+		}
+		if ip, e := netip.ParseAddr(host); e != nil || !publicBlobAddr(ip, allowLocal) {
+			return errors.New("direct download: address not allowed")
+		}
+		return nil
+	}}
+	t.DialContext = dialer.DialContext
+	return &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+// blobRequest makes the GET for a URL the authority gave for a blob,
+// refusing one that isn't HTTPS, carries credentials, or names an address
+// that isn't public. The connection checks the address a name resolves to.
+func blobRequest(ctx context.Context, raw string, allowLocal bool) (*http.Request, bool) {
+	req, e := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if e != nil || req.URL.User != nil || req.URL.Hostname() == "" {
+		return nil, false
+	}
+	if req.URL.Scheme != "https" && !(allowLocal && req.URL.Scheme == "http") {
+		return nil, false
+	}
+	if ip, e := netip.ParseAddr(req.URL.Hostname()); e == nil && !publicBlobAddr(ip, allowLocal) {
+		return nil, false
+	}
+	return req, true
+}
+
+var (
+	// sharedAddressSpace is carrier-grade NAT (RFC 6598), which netip counts as public.
+	sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
+	// nat64 embeds an IPv4 address (RFC 6052), which is checked in its place.
+	nat64 = netip.MustParsePrefix("64:ff9b::/96")
+)
+
+func publicBlobAddr(ip netip.Addr, allowLocal bool) bool {
+	ip = ip.Unmap()
+	if nat64.Contains(ip) {
+		b := ip.As16()
+		ip = netip.AddrFrom4([4]byte(b[12:]))
+	}
+	if allowLocal && ip.IsLoopback() {
+		return true
+	}
+	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !sharedAddressSpace.Contains(ip)
+}
 
 func (r *Replica) prepareURLs(ctx context.Context, rows []Row) {
 	r.urlMu.Lock()
@@ -171,8 +241,7 @@ func (r *Replica) openDownload(ctx context.Context, row Row) (io.ReadCloser, err
 	u := r.urls[row.BlobID]
 	r.urlMu.Unlock()
 	if u.url != "" && time.Since(u.issued) < downloadURLTTL/2 {
-		req, e := http.NewRequestWithContext(ctx, http.MethodGet, u.url, nil)
-		if e == nil && req.URL.User == nil && (req.URL.Scheme == "http" || req.URL.Scheme == "https") {
+		if req, ok := blobRequest(ctx, u.url, allowLocalBlobURLs); ok {
 			resp, e := blobHTTP.Do(req)
 			if e == nil {
 				if resp.StatusCode == http.StatusOK {

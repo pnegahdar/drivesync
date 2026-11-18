@@ -89,3 +89,9 @@ func (r *Replica) Fetch(ctx context.Context, patterns ...string) (FetchResult, e
 	}
 	return out, publicError(e)
 }
+
+// AllowLocalBlobURLsForTests lets direct blob downloads in this process reach
+// a blob host on loopback over plain HTTP, such as an httptest server. Direct
+// downloads otherwise go only to public addresses over HTTPS. Call it from a
+// test before any replica starts; never in a program.
+func AllowLocalBlobURLsForTests() { engine.AllowLocalBlobURLs() }

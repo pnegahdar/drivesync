@@ -19,8 +19,8 @@ func (r *Replica) initialSnapshot(ctx context.Context) (Delta, bool) {
 	if e != nil || version == 0 || u == "" {
 		return Delta{}, false
 	}
-	req, e := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if e != nil || req.URL.User != nil || (req.URL.Scheme != "https" && req.URL.Scheme != "http") {
+	req, ok := blobRequest(ctx, u, allowLocalBlobURLs)
+	if !ok {
 		return Delta{}, false
 	}
 	resp, e := blobHTTP.Do(req)
