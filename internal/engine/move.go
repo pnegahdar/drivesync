@@ -67,20 +67,23 @@ func relocateMovedRoot(dir, folder, state string) error {
 	if json.Unmarshal([]byte(saved), &savedID) != nil || savedID.Token == "" || savedID.Inode == 0 || savedID.Folder != folder {
 		return fmt.Errorf("moved root has no saved identity: %w", ErrInvalid)
 	}
-	// The marker token and inode are the root's identity. Its device number
-	// is not: the same volume remounts with another one (see
-	// samePersistentIdentity), and callers reattach with Moved after restarts.
-	live, err := identifyRoot(dir)
-	if err != nil || live.Inode == 0 || !samePersistentIdentity(live, savedID) {
-		return fmt.Errorf("root is neither the attached directory nor the same directory renamed: %w", ErrInvalid)
-	}
 	var binding string
 	err = db.QueryRow("SELECT value FROM config WHERE key='binding'").Scan(&binding)
 	if err != nil || !strings.HasPrefix(binding, prefix) || !filepath.IsAbs(binding[len(prefix):]) {
 		return fmt.Errorf("state binding does not match the previous path: %w", ErrInvalid)
 	}
 	want := prefix + dir
-	if binding == want && oldDir == dir {
+	// At the recorded path the marker token and inode identify the root; its
+	// device number doesn't, since the same volume remounts with another one
+	// and callers reattach with Moved after every restart. At a new path the
+	// device must match too: inode numbers repeat across volumes, so a copy
+	// carrying the marker could otherwise take over the index.
+	samePath := binding == want && oldDir == dir
+	live, err := identifyRoot(dir)
+	if err != nil || live.Inode == 0 || !samePersistentIdentity(live, savedID) || (!samePath && (live.Device == 0 || live.Device != savedID.Device)) {
+		return fmt.Errorf("root is neither the attached directory nor the same directory renamed: %w", ErrInvalid)
+	}
+	if samePath {
 		return nil
 	}
 	if oldDir != dir && binding != prefix+oldDir {

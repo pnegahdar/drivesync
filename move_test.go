@@ -2,6 +2,7 @@ package drivesync
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -161,5 +162,67 @@ func TestMovedRootKeepsIndex(t *testing.T) {
 	fresh := filepath.Join(base, "fresh-state")
 	if _, err = Attach(ctx, client, folder.ID, key, dir2, Options{StateDir: fresh, Manual: true, Moved: true}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("moved without state: %v", err)
+	}
+}
+
+// A saved device number that no longer matches, as after macOS renumbers a
+// volume, still reattaches at the recorded path, but a new path needs the
+// same device: inode numbers repeat across volumes.
+func TestMovedRootDeviceMattersOnlyAtANewPath(t *testing.T) {
+	ctx := context.Background()
+	client := moveServer(t, NewMemoryBlobStore(), ServerOptions{}).Client(Principal{"tenant", "owner"})
+	key := NewFolderKey()
+	folder, err := client.CreateFolder(ctx, FolderSpec{Name: "box"}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := t.TempDir()
+	dir1, state := filepath.Join(base, "one"), filepath.Join(base, "state")
+	if err = os.MkdirAll(dir1, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	replica, err := Attach(ctx, client, folder.ID, key, dir1, Options{StateDir: state, Manual: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = replica.Close(); err != nil {
+		t.Fatal(err)
+	}
+	renumber := func() {
+		t.Helper()
+		db, err := sql.Open("sqlite", filepath.Join(state, "index.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var saved string
+		if err = db.QueryRow("SELECT value FROM config WHERE key='root'").Scan(&saved); err != nil {
+			t.Fatal(err)
+		}
+		var identity map[string]any
+		if err = json.Unmarshal([]byte(saved), &identity); err != nil {
+			t.Fatal(err)
+		}
+		identity["Device"] = identity["Device"].(float64) + 3
+		next, _ := json.Marshal(identity)
+		if _, err = db.Exec("UPDATE config SET value=? WHERE key='root'", string(next)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	renumber()
+	replica, err = Attach(ctx, client, folder.ID, key, dir1, Options{StateDir: state, Manual: true, Moved: true})
+	if err != nil {
+		t.Fatalf("same path after a renumber: %v", err)
+	}
+	if err = replica.Close(); err != nil {
+		t.Fatal(err)
+	}
+	renumber()
+	dir2 := filepath.Join(base, "two")
+	if err = os.Rename(dir1, dir2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = Attach(ctx, client, folder.ID, key, dir2, Options{StateDir: state, Manual: true, Moved: true}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("new path on another device: %v", err)
 	}
 }

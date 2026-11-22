@@ -72,6 +72,9 @@ func deviceNumberChangeOnRemount(t *testing.T, moved bool) {
 	mountImage(t, shared, mShared) // plugged in first this time
 	after, _ := os.Stat(dir)
 	t.Logf("st_dev before=%v after=%v", before.Sys(), after.Sys())
+	if device(before) == device(after) || inodeOf(before) != inodeOf(after) {
+		t.Fatalf("remount kept st_dev %d or changed inode %d -> %d; the test needs a renumbered volume", device(after), inodeOf(before), inodeOf(after))
+	}
 	a, e = Attach(syncCtx, c, f.ID, k, dir, Options{Name: "a", Manual: true, StateDir: state, Moved: moved})
 	if e != nil {
 		t.Fatal(e)
