@@ -64,11 +64,14 @@ func relocateMovedRoot(dir, folder, state string) error {
 		return fmt.Errorf("moved root has no saved identity: %w", ErrInvalid)
 	}
 	var savedID rootIdentity
-	if json.Unmarshal([]byte(saved), &savedID) != nil || savedID.Token == "" || savedID.Inode == 0 || savedID.Device == 0 || savedID.Folder != folder {
+	if json.Unmarshal([]byte(saved), &savedID) != nil || savedID.Token == "" || savedID.Inode == 0 || savedID.Folder != folder {
 		return fmt.Errorf("moved root has no saved identity: %w", ErrInvalid)
 	}
+	// The marker token and inode are the root's identity. Its device number
+	// is not: the same volume remounts with another one (see
+	// samePersistentIdentity), and callers reattach with Moved after restarts.
 	live, err := identifyRoot(dir)
-	if err != nil || live.Folder != folder || live.Token != savedID.Token || live.Inode == 0 || live.Inode != savedID.Inode || live.Device == 0 || live.Device != savedID.Device {
+	if err != nil || live.Inode == 0 || !samePersistentIdentity(live, savedID) {
 		return fmt.Errorf("root is neither the attached directory nor the same directory renamed: %w", ErrInvalid)
 	}
 	var binding string

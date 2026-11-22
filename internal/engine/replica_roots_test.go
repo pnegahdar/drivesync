@@ -39,7 +39,15 @@ func qaUnmount(t *testing.T, at string) {
 // order (the same is true of USB disks on Linux, and of NFS/btrfs anonymous
 // devices across reboots). The same volume, same path, same marker and same
 // inode remounts with a different st_dev and the replica is paused forever.
+// A caller that reattaches every saved root with Moved, in case a rename was
+// interrupted, must get its replica back the same way.
 func TestDeviceNumberChangeOnRemountWedges(t *testing.T) {
+	for _, moved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("moved=%v", moved), func(t *testing.T) { deviceNumberChangeOnRemount(t, moved) })
+	}
+}
+
+func deviceNumberChangeOnRemount(t *testing.T, moved bool) {
 	other, shared := diskImage(t, "qaother"), diskImage(t, "qashared")
 	mounts := t.TempDir()
 	mOther, mShared := filepath.Join(mounts, "other"), filepath.Join(mounts, "usb")
@@ -64,7 +72,7 @@ func TestDeviceNumberChangeOnRemountWedges(t *testing.T) {
 	mountImage(t, shared, mShared) // plugged in first this time
 	after, _ := os.Stat(dir)
 	t.Logf("st_dev before=%v after=%v", before.Sys(), after.Sys())
-	a, e = Attach(syncCtx, c, f.ID, k, dir, Options{Name: "a", Manual: true, StateDir: state})
+	a, e = Attach(syncCtx, c, f.ID, k, dir, Options{Name: "a", Manual: true, StateDir: state, Moved: moved})
 	if e != nil {
 		t.Fatal(e)
 	}
