@@ -12,6 +12,7 @@ type ExportEntry struct {
 	Path      string
 	Size      int64
 	Directory bool
+	Mode      uint32 // perm bits, as stored
 }
 
 // ExportFolder visits the authority's current folder tree without a replica.
@@ -23,6 +24,6 @@ func (c *Client) ExportFolder(ctx context.Context, id string, key FolderKey, vis
 		return ErrInvalid
 	}
 	return publicError(engine.ExportFolder(ctx, c.client, id, engine.FolderKey(key), func(m engine.FileMetadata, writeTo func(io.Writer) error) error {
-		return visit(ExportEntry{Path: m.Path, Size: m.Size, Directory: m.Directory}, writeTo)
+		return visit(ExportEntry{Path: m.Path, Size: m.Size, Directory: m.Directory, Mode: m.Mode}, writeTo)
 	}))
 }
