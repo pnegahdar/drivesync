@@ -563,8 +563,10 @@ func (im *importer) commit(ctx context.Context, batch []*importPending) error {
 					}
 					continue
 				}
-				_ = im.c.CancelUpload(context.WithoutCancel(ctx), im.id, p.ticket.ID)
-				delete(im.held, p.ticket.ID)
+				// A ticket whose cancel didn't go through stays for cleanup.
+				if e := im.c.CancelUpload(context.WithoutCancel(ctx), im.id, p.ticket.ID); e == nil || errors.Is(e, ErrDenied) {
+					delete(im.held, p.ticket.ID)
+				}
 				im.forget(p)
 				if e := im.reject(p.entry.Path, importReasonAppeared); e != nil {
 					im.batch = append(rest, im.batch...)
@@ -608,8 +610,12 @@ func (im *importer) commit(ctx context.Context, batch []*importPending) error {
 		case errors.As(err, &limit) || errors.Is(err, ErrQuota):
 			im.batch = append(batch, im.batch...)
 			return err
+		case commitRefused(err):
+			// The server answered and rolled the batch back: its tickets stay
+			// for cleanup to cancel.
+			return err
 		default:
-			// A transport error leaves the batch in doubt: never cancel it.
+			// A lost or unreadable answer leaves the batch in doubt: never cancel it.
 			for _, p := range batch {
 				delete(im.held, p.ticket.ID)
 			}
@@ -617,6 +623,18 @@ func (im *importer) commit(ctx context.Context, batch []*importPending) error {
 		}
 	}
 	return nil
+}
+
+// commitRefused says the server answered a commit with its verdict, after
+// which nothing of it is committed. A store's own error, a cancelled context
+// or a reply that never came, or came unreadable, may have committed.
+func commitRefused(err error) bool {
+	for _, verdict := range []error{ErrDenied, ErrInvalid, ErrIntegrity, ErrKey, ErrBusy, ErrConflict, ErrWaitLimit} {
+		if errors.Is(err, verdict) {
+			return true
+		}
+	}
+	return false
 }
 
 // rewrite reserves and uploads an expired entry again, keeping it marked so a

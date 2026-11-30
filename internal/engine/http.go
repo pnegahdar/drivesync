@@ -88,6 +88,9 @@ func encodeError(e error) *wireError {
 	}
 	return &wireError{Code: code}
 }
+
+var errReplyUnreadable = errors.New("drivesync transport error: unreadable reply")
+
 func decodeError(e *wireError) error {
 	if e == nil {
 		return nil
@@ -294,7 +297,8 @@ func (c *HTTPClient) rpc(ctx context.Context, in WireRequest) (wireResponse, err
 	}
 	defer r.Body.Close()
 	if e = c.decodeResponse(r.Body, &out); e != nil {
-		return out, e
+		// Not the server's verdict: whatever it did stands unknown.
+		return out, errReplyUnreadable
 	}
 	if out.Error != nil {
 		return out, decodeError(out.Error)

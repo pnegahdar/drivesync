@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -29,9 +32,25 @@ type importFault struct {
 	commitPaths   int
 	failUploadNth int // fail the nth Upload after its bytes land, then stop the import
 	uploads       int
-	refuseCommits int // answer this many Commits ErrQuota without committing
-	refuseNth     int // answer the nth Commit ErrQuota without committing
+	refuseCommits int    // answer this many Commits ErrQuota without committing
+	refuseNth     int    // answer the nth Commit ErrQuota without committing
+	invalidCommit int    // send this many Commits with metadata the server refuses
+	conflictPath  string // answer the first Commit with a conflict on this path ID
+	failCancels   int    // fail this many CancelUploads without cancelling
 	calls         int
+}
+
+func (f *importFault) CancelUpload(ctx context.Context, id, ticket string) error {
+	f.mu.Lock()
+	fail := f.failCancels > 0
+	if fail {
+		f.failCancels--
+	}
+	f.mu.Unlock()
+	if fail {
+		return errLost
+	}
+	return f.Client.CancelUpload(ctx, id, ticket)
 }
 
 func (f *importFault) exportPage(ctx context.Context, id string, version uint64, page string) (Delta, error) {
@@ -73,6 +92,11 @@ func (f *importFault) Commit(ctx context.Context, id string, m []Mutation) (Delt
 		f.mu.Unlock()
 		return Delta{}, ErrQuota
 	}
+	if pid := f.conflictPath; pid != "" {
+		f.conflictPath = ""
+		f.mu.Unlock()
+		return Delta{}, &ConflictError{Paths: []string{pid}}
+	}
 	expire := f.expireCommit > 0
 	if expire {
 		f.expireCommit--
@@ -80,6 +104,13 @@ func (f *importFault) Commit(ctx context.Context, id string, m []Mutation) (Delt
 	repeat := f.repeatCommit > 0
 	if repeat {
 		f.repeatCommit--
+	}
+	if f.invalidCommit > 0 {
+		f.invalidCommit--
+		m = slices.Clone(m)
+		for i := range m {
+			m[i].Metadata = m[i].Metadata[:1]
+		}
 	}
 	f.mu.Unlock()
 	if expire {
@@ -610,6 +641,40 @@ func TestImportFolderReleasesEveryUncommittedTicket(t *testing.T) {
 			})
 		})
 	}
+	// The server refuses a batch it can't commit: it rolled back, so its
+	// tickets are this import's to cancel, never left in doubt.
+	t.Run("the server refuses the commit", func(t *testing.T) {
+		eachTransport(t, func(t *testing.T, s *Server, c Client) {
+			f, k := folderFor(t, c, Limits{})
+			fault := &importFault{Client: c, invalidCommit: 1}
+			got, err := runImport(t, fault, f, k, []importFile{{path: "a", data: "x"}, {path: "b", data: "y"}})
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatal(got, err)
+			}
+			for _, path := range []string{"a", "b"} {
+				pid, _ := PathID(k, f.ID, path)
+				if _, err := c.Reserve(context.Background(), f.ID, UploadRequest{SessionID: strings.Repeat("f", 32), PathID: pid, SealedSize: SealedSize(1)}); err != nil {
+					t.Fatalf("%s stayed held: %v", path, err)
+				}
+			}
+		})
+	})
+	// A conflicting path whose cancel fails is still cancelled before the import
+	// returns.
+	t.Run("a conflict's cancel fails", func(t *testing.T) {
+		eachTransport(t, func(t *testing.T, s *Server, c Client) {
+			f, k := folderFor(t, c, Limits{})
+			pid, _ := PathID(k, f.ID, "a")
+			fault := &importFault{Client: c, conflictPath: pid, failCancels: 1}
+			got, err := runImport(t, fault, f, k, []importFile{{path: "a", data: "x"}, {path: "b", data: "y"}})
+			if err != nil || got["a"].State != ImportRejected || got["b"].State != ImportImported {
+				t.Fatal(got, err)
+			}
+			if _, err := c.Reserve(context.Background(), f.ID, UploadRequest{SessionID: strings.Repeat("f", 32), PathID: pid, SealedSize: SealedSize(1)}); err != nil {
+				t.Fatalf("a stayed held: %v", err)
+			}
+		})
+	})
 	// An expired entry's second ticket is released when its own commit fails.
 	t.Run("a rewrite's commit fails", func(t *testing.T) {
 		eachTransport(t, func(t *testing.T, s *Server, c Client) {
@@ -629,4 +694,18 @@ func TestImportFolderReleasesEveryUncommittedTicket(t *testing.T) {
 			}
 		})
 	})
+}
+
+// A reply that arrives unreadable, such as a proxy's error page, is no verdict:
+// the commit may have landed, so it is never mistaken for a refusal.
+func TestAnUnreadableReplyIsNoRefusal(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, "<html>bad gateway</html>")
+	}))
+	defer srv.Close()
+	_, err := (&HTTPClient{BaseURL: srv.URL}).Commit(context.Background(), "f", nil)
+	if err == nil || commitRefused(err) {
+		t.Fatal(err)
+	}
 }
