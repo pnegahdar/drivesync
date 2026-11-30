@@ -30,6 +30,8 @@ type importFault struct {
 	failUploadNth int // fail the nth Upload after its bytes land, then stop the import
 	uploads       int
 	refuseCommits int // answer this many Commits ErrQuota without committing
+	refuseNth     int // answer the nth Commit ErrQuota without committing
+	calls         int
 }
 
 func (f *importFault) exportPage(ctx context.Context, id string, version uint64, page string) (Delta, error) {
@@ -63,8 +65,11 @@ func (f *importFault) Upload(ctx context.Context, id string, t Ticket, r io.Read
 
 func (f *importFault) Commit(ctx context.Context, id string, m []Mutation) (Delta, error) {
 	f.mu.Lock()
-	if f.refuseCommits > 0 {
-		f.refuseCommits--
+	f.calls++
+	if f.refuseCommits > 0 || f.calls == f.refuseNth {
+		if f.refuseCommits > 0 {
+			f.refuseCommits--
+		}
 		f.mu.Unlock()
 		return Delta{}, ErrQuota
 	}
@@ -605,4 +610,23 @@ func TestImportFolderReleasesEveryUncommittedTicket(t *testing.T) {
 			})
 		})
 	}
+	// An expired entry's second ticket is released when its own commit fails.
+	t.Run("a rewrite's commit fails", func(t *testing.T) {
+		eachTransport(t, func(t *testing.T, s *Server, c Client) {
+			var mu sync.Mutex
+			now := time.Now()
+			s.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+			advance := func() { mu.Lock(); now = now.Add(time.Hour); mu.Unlock() }
+			f, k := folderFor(t, c, Limits{})
+			fault := &importFault{Client: c, expireCommit: 1, advance: advance, refuseNth: 2}
+			got, err := runImport(t, fault, f, k, []importFile{{path: "late", data: "x"}})
+			if !errors.Is(err, ErrQuota) {
+				t.Fatal(got, err)
+			}
+			pid, _ := PathID(k, f.ID, "late")
+			if _, err := c.Reserve(context.Background(), f.ID, UploadRequest{SessionID: strings.Repeat("f", 32), PathID: pid, SealedSize: SealedSize(1)}); err != nil {
+				t.Fatalf("the rewrite stayed held: %v", err)
+			}
+		})
+	})
 }
