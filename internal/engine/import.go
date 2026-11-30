@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,7 +19,6 @@ type ImportEntry struct {
 	Path      string
 	Directory bool
 	Size      int64
-	Mode      uint32
 	Open      func(context.Context) (io.ReadCloser, error)
 }
 
@@ -33,7 +34,6 @@ const (
 	ImportRejected = "rejected"
 
 	importReasonName      = "its name can't be stored in a drive"
-	importReasonMode      = "its mode can't be stored in a drive"
 	importReasonUnderFile = "a file is where its folder would be"
 	importReasonOccupied  = "something else is already at its path"
 	importReasonDifferent = "a different file was already there; it was left alone"
@@ -102,9 +102,10 @@ type importer struct {
 	planFiles map[string]bool
 	planDirs  map[string]bool
 
-	batch  []*importPending
-	doubt  []*importPending // a batch whose commit is unknown
-	cancel []Ticket         // uncommitted tickets to retire on return
+	batch []*importPending
+	// held is every ticket reserved and not yet committed or in doubt, by
+	// ID: what the import retires when it returns, whatever stopped it.
+	held map[string]Ticket
 }
 
 // ImportFolder writes entries into an existing folder without a replica. It
@@ -135,15 +136,12 @@ func ImportFolder(ctx context.Context, c Client, id string, key FolderKey, sessi
 		return err
 	}
 	im := &importer{c: c, pages: pages, id: id, key: key, session: session, result: result,
-		planFiles: map[string]bool{}, planDirs: map[string]bool{}}
+		planFiles: map[string]bool{}, planDirs: map[string]bool{}, held: map[string]Ticket{}}
 	defer func() {
 		// Retire every ticket that can't have landed. An in-doubt batch is left
 		// for the next call's index, which adopts what committed by BlobID.
-		for _, p := range im.batch {
-			im.cancel = append(im.cancel, p.ticket)
-		}
-		for _, t := range im.cancel {
-			_ = c.CancelUpload(context.WithoutCancel(ctx), id, t.ID)
+		for _, ticket := range slices.Sorted(maps.Keys(im.held)) {
+			_ = c.CancelUpload(context.WithoutCancel(ctx), id, ticket)
 		}
 		if err == nil {
 			err = ctx.Err()
@@ -235,15 +233,6 @@ func (im *importer) add(ctx context.Context, e ImportEntry, tries int) error {
 	if e.Size < 0 || (e.Directory && (e.Size != 0 || e.Open != nil)) || (!e.Directory && e.Open == nil) {
 		return ErrInvalid
 	}
-	if e.Mode&^0777 != 0 {
-		return im.reject(p, importReasonMode)
-	}
-	if e.Mode == 0 {
-		e.Mode = 0644
-		if e.Directory {
-			e.Mode = 0755
-		}
-	}
 	for i := strings.IndexByte(p, '/'); i >= 0; i = nextSlash(p, i) {
 		if a := p[:i]; im.liveFiles[a] || im.planFiles[a] {
 			return im.reject(p, importReasonUnderFile)
@@ -288,6 +277,15 @@ func (im *importer) add(ctx context.Context, e ImportEntry, tries int) error {
 		return err
 	}
 	return nil
+}
+
+// mode is the entry's stored mode: an import carries none, so files are
+// 0644 and directories 0755.
+func (e ImportEntry) mode() uint32 {
+	if e.Directory {
+		return 0755
+	}
+	return 0644
 }
 
 func nextSlash(p string, i int) int {
@@ -383,7 +381,7 @@ func sourceError(ctx context.Context, e error) error {
 // write reserves, uploads, and queues one entry, then flushes a full batch.
 func (im *importer) write(ctx context.Context, p *importPending, tries int) error {
 	e := p.entry
-	preview, err := SealMetadata(im.key, im.id, p.pid, FileMetadata{Path: e.Path, BlobID: strings.Repeat("0", 32), Size: e.Size, Mode: e.Mode, Directory: e.Directory, Hash: placeholderHash(e)})
+	preview, err := SealMetadata(im.key, im.id, p.pid, FileMetadata{Path: e.Path, BlobID: strings.Repeat("0", 32), Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: placeholderHash(e)})
 	if err != nil {
 		return im.reject(e.Path, importReasonName)
 	}
@@ -416,9 +414,9 @@ func (im *importer) write(ctx context.Context, p *importPending, tries int) erro
 		return err
 	}
 	p.ticket = t
+	im.held[t.ID] = t
 	hash, err := im.upload(ctx, p)
 	if err != nil {
-		im.cancel = append(im.cancel, t)
 		if ce := ctx.Err(); ce != nil {
 			return ce
 		}
@@ -427,9 +425,8 @@ func (im *importer) write(ctx context.Context, p *importPending, tries int) erro
 		}
 		return err
 	}
-	sealed, err := SealMetadata(im.key, im.id, p.pid, FileMetadata{Path: e.Path, BlobID: t.BlobID, Size: e.Size, Mode: e.Mode, Directory: e.Directory, Hash: hash})
+	sealed, err := SealMetadata(im.key, im.id, p.pid, FileMetadata{Path: e.Path, BlobID: t.BlobID, Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: hash})
 	if err != nil {
-		im.cancel = append(im.cancel, t)
 		return err
 	}
 	p.mutation = Mutation{PathID: p.pid, BaseVersion: p.base, TicketID: t.ID, Metadata: sealed}
@@ -567,6 +564,7 @@ func (im *importer) commit(ctx context.Context, batch []*importPending) error {
 					continue
 				}
 				_ = im.c.CancelUpload(context.WithoutCancel(ctx), im.id, p.ticket.ID)
+				delete(im.held, p.ticket.ID)
 				im.forget(p)
 				if e := im.reject(p.entry.Path, importReasonAppeared); e != nil {
 					im.batch = append(rest, im.batch...)
@@ -578,7 +576,6 @@ func (im *importer) commit(ctx context.Context, batch []*importPending) error {
 			again := batch[:0:0]
 			for _, p := range batch {
 				if p.expired {
-					im.cancel = append(im.cancel, p.ticket)
 					im.forget(p)
 					if e := im.reject(p.entry.Path, importReasonExpiring); e != nil {
 						im.batch = append(again, im.batch...)
@@ -606,7 +603,6 @@ func (im *importer) commit(ctx context.Context, batch []*importPending) error {
 			return nil
 		case errors.As(err, &limit) && limit.Limit == "file bytes":
 			p := batch[0]
-			im.cancel = append(im.cancel, p.ticket)
 			im.forget(p)
 			return im.reject(p.entry.Path, importReasonFileLimit)
 		case errors.As(err, &limit) || errors.Is(err, ErrQuota):
@@ -614,7 +610,9 @@ func (im *importer) commit(ctx context.Context, batch []*importPending) error {
 			return err
 		default:
 			// A transport error leaves the batch in doubt: never cancel it.
-			im.doubt = append(im.doubt, batch...)
+			for _, p := range batch {
+				delete(im.held, p.ticket.ID)
+			}
 			return err
 		}
 	}
@@ -625,7 +623,7 @@ func (im *importer) commit(ctx context.Context, batch []*importPending) error {
 // second expiry rejects it, and commits it alone.
 func (im *importer) rewrite(ctx context.Context, p *importPending) error {
 	e := p.entry
-	preview, err := SealMetadata(im.key, im.id, p.pid, FileMetadata{Path: e.Path, BlobID: strings.Repeat("0", 32), Size: e.Size, Mode: e.Mode, Directory: e.Directory, Hash: placeholderHash(e)})
+	preview, err := SealMetadata(im.key, im.id, p.pid, FileMetadata{Path: e.Path, BlobID: strings.Repeat("0", 32), Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: placeholderHash(e)})
 	if err != nil {
 		return err
 	}
@@ -634,17 +632,16 @@ func (im *importer) rewrite(ctx context.Context, p *importPending) error {
 		return err
 	}
 	p.ticket = t
+	im.held[t.ID] = t
 	hash, err := im.upload(ctx, p)
 	if err != nil {
-		im.cancel = append(im.cancel, t)
 		if errors.Is(err, errImportSource) || errors.Is(err, errImportOpen) {
 			return im.reject(e.Path, reasonOf(err))
 		}
 		return err
 	}
-	sealed, err := SealMetadata(im.key, im.id, p.pid, FileMetadata{Path: e.Path, BlobID: t.BlobID, Size: e.Size, Mode: e.Mode, Directory: e.Directory, Hash: hash})
+	sealed, err := SealMetadata(im.key, im.id, p.pid, FileMetadata{Path: e.Path, BlobID: t.BlobID, Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: hash})
 	if err != nil {
-		im.cancel = append(im.cancel, t)
 		return err
 	}
 	p.mutation = Mutation{PathID: p.pid, BaseVersion: p.base, TicketID: t.ID, Metadata: sealed}
@@ -658,6 +655,7 @@ func (im *importer) rewrite(ctx context.Context, p *importPending) error {
 
 // landed records a committed path in the index so later entries see it.
 func (im *importer) landed(p *importPending) {
+	delete(im.held, p.ticket.ID)
 	e := p.entry
 	im.rows[p.pid] = importRow{path: e.Path, dir: e.Directory, size: e.Size, blob: p.ticket.BlobID}
 	if e.Directory {

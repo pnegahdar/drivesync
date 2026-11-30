@@ -29,6 +29,7 @@ type importFault struct {
 	commitPaths   int
 	failUploadNth int // fail the nth Upload after its bytes land, then stop the import
 	uploads       int
+	refuseCommits int // answer this many Commits ErrQuota without committing
 }
 
 func (f *importFault) exportPage(ctx context.Context, id string, version uint64, page string) (Delta, error) {
@@ -62,6 +63,11 @@ func (f *importFault) Upload(ctx context.Context, id string, t Ticket, r io.Read
 
 func (f *importFault) Commit(ctx context.Context, id string, m []Mutation) (Delta, error) {
 	f.mu.Lock()
+	if f.refuseCommits > 0 {
+		f.refuseCommits--
+		f.mu.Unlock()
+		return Delta{}, ErrQuota
+	}
 	expire := f.expireCommit > 0
 	if expire {
 		f.expireCommit--
@@ -95,7 +101,6 @@ type importFile struct {
 	path string
 	dir  bool
 	data string
-	mode uint32
 	open func(context.Context) (io.ReadCloser, error)
 	size int64 // when set, the declared size differs from data
 }
@@ -108,7 +113,7 @@ func entriesOf(files []importFile) func(context.Context) (ImportEntry, bool, err
 		}
 		f := files[i]
 		i++
-		e := ImportEntry{Path: f.path, Directory: f.dir, Mode: f.mode}
+		e := ImportEntry{Path: f.path, Directory: f.dir}
 		if !f.dir {
 			e.Size = int64(len(f.data))
 			if f.size != 0 {
@@ -198,7 +203,7 @@ func TestImportFolderRoundTripsATreeAndAdoptsOnRerun(t *testing.T) {
 			{path: "A.txt", data: "upper"},
 			{path: "a.txt", data: "lower"},
 			{path: "bin", dir: true},
-			{path: "bin/run.sh", data: "#!/bin/sh\n", mode: 0755},
+			{path: "bin/run.sh", data: "#!/bin/sh\n"},
 			{path: "big.bin", data: strings.Repeat("x", 3*ChunkSize+7)},
 		}
 		for i := range 520 {
@@ -215,7 +220,7 @@ func TestImportFolderRoundTripsATreeAndAdoptsOnRerun(t *testing.T) {
 		}
 		wantStates(t, got, want)
 		tree := exportTree(t, c, f, k)
-		if len(tree) != len(files) || tree["empty"] != "dir 755" || tree["A.txt"] != "644 upper" || tree["a.txt"] != "644 lower" || tree["bin/run.sh"] != "755 #!/bin/sh\n" || tree["many/519"] != "644 519" {
+		if len(tree) != len(files) || tree["empty"] != "dir 755" || tree["A.txt"] != "644 upper" || tree["a.txt"] != "644 lower" || tree["bin/run.sh"] != "644 #!/bin/sh\n" || tree["many/519"] != "644 519" {
 			t.Fatalf("exported %d paths: %v %v %v", len(tree), tree["empty"], tree["A.txt"], tree["bin/run.sh"])
 		}
 		again, err := runImport(t, c, f, k, files)
@@ -564,4 +569,40 @@ func TestPreparedFolderCreation(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// An import stopped by a refused commit leaves no path held: every ticket
+// it reserved and didn't commit is retired, including entries a quota split
+// never reached and one uploaded while an older batch's flush failed, so
+// another session reserves them at once.
+func TestImportFolderReleasesEveryUncommittedTicket(t *testing.T) {
+	for name, tc := range map[string]struct {
+		refuse int
+		near   bool
+	}{
+		"a quota split stops at its first entry": {refuse: 2},
+		"an older batch's flush fails":           {refuse: 1, near: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eachTransport(t, func(t *testing.T, s *Server, c Client) {
+				f, k := folderFor(t, c, Limits{})
+				if tc.near {
+					// The first ticket is about to expire when the second is queued.
+					importNow = func() time.Time { return time.Now().Add(24 * time.Hour) }
+					defer func() { importNow = time.Now }()
+				}
+				fault := &importFault{Client: c, refuseCommits: tc.refuse}
+				got, err := runImport(t, fault, f, k, []importFile{{path: "a", data: "x"}, {path: "b", data: "y"}, {path: "c", data: "z"}})
+				if !errors.Is(err, ErrQuota) {
+					t.Fatal(got, err)
+				}
+				for _, path := range []string{"a", "b", "c"} {
+					pid, _ := PathID(k, f.ID, path)
+					if _, err := c.Reserve(context.Background(), f.ID, UploadRequest{SessionID: strings.Repeat("f", 32), PathID: pid, SealedSize: SealedSize(1)}); err != nil {
+						t.Fatalf("%s stayed held: %v", path, err)
+					}
+				}
+			})
+		})
+	}
 }

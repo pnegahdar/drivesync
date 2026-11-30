@@ -40,7 +40,7 @@ func TestPublicImportFolderAndPreparedCreation(t *testing.T) {
 			}
 			entries := []ImportEntry{
 				{Path: "docs", Directory: true},
-				{Path: "docs/run.sh", Size: 3, Mode: 0755, Open: func(context.Context) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader("sh\n")), nil }},
+				{Path: "docs/run.sh", Size: 3, Open: func(context.Context) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader("sh\n")), nil }},
 			}
 			got := map[string]string{}
 			i := 0
@@ -55,16 +55,14 @@ func TestPublicImportFolderAndPreparedCreation(t *testing.T) {
 				t.Fatal(got, err)
 			}
 			var exported bytes.Buffer
-			modes := map[string]uint32{}
 			err = client.ExportFolder(ctx, ch.ID, key, func(e ExportEntry, write func(io.Writer) error) error {
-				modes[e.Path] = e.Mode
 				if write != nil {
 					return write(&exported)
 				}
 				return nil
 			})
-			if err != nil || exported.String() != "sh\n" || modes["docs/run.sh"] != 0755 || modes["docs"] != 0755 {
-				t.Fatal(err, exported.String(), modes)
+			if err != nil || exported.String() != "sh\n" {
+				t.Fatal(err, exported.String())
 			}
 		})
 	}

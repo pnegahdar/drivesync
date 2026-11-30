@@ -66,8 +66,7 @@ func (c *Client) VerifyKey(ctx context.Context, id string, key FolderKey) error 
 type ImportEntry struct {
 	Path      string // exactly as exported: case and normalization kept
 	Directory bool
-	Size      int64  // plaintext; 0 for a directory
-	Mode      uint32 // perm bits; 0 means 0644 for files, 0755 for directories
+	Size      int64 // plaintext; 0 for a directory
 	Open      func(context.Context) (io.ReadCloser, error)
 }
 
