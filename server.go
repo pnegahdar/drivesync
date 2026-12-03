@@ -24,6 +24,11 @@ type ServerOptions struct {
 	// signs URLs offers new replicas a packed snapshot. Zero selects 1,000;
 	// negative disables snapshots.
 	SnapshotRows int
+	// MaintenanceError, when set, receives each maintenance pass that failed,
+	// so an embedder can log it. Run retries on the next pass. A pass that only
+	// ran out of time is not a failure. It runs on Run's goroutine and may be
+	// called every GCInterval while a store is unavailable.
+	MaintenanceError func(error)
 }
 
 // Server authorizes every operation independently of transport authentication.
@@ -47,6 +52,9 @@ func NewServer(meta *MetaStore, blobs BlobStore, opts ServerOptions) *Server {
 		s.Now = opts.Clock
 	}
 	s.SnapshotRows = opts.SnapshotRows
+	if opts.MaintenanceError != nil {
+		s.MaintenanceError = func(e error) { opts.MaintenanceError(publicError(e)) }
+	}
 	if opts.MaxWaitsPerPrincipal > 0 {
 		s.SetMaxWaitsPerPrincipal(opts.MaxWaitsPerPrincipal)
 	}
@@ -57,6 +65,8 @@ func NewServer(meta *MetaStore, blobs BlobStore, opts ServerOptions) *Server {
 // and tombstones until ctx is cancelled. SQLite metadata is one authority
 // process per database file. Postgres metadata can be shared: an upload lease
 // is renewed while bytes flow, and recovery retires only an expired lease.
+// A failed pass is retried and reported through ServerOptions.MaintenanceError;
+// Run returns only when ctx ends, or ErrBusy when another Run is active.
 // Cancel and join Run before closing the stores.
 func (s *Server) Run(ctx context.Context) error { return publicError(s.server.Run(ctx, s.interval)) }
 

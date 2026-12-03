@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -73,10 +72,10 @@ func (s *Server) retireRow(m *Metadata, r Row) {
 }
 
 // CollectGarbage expires tickets and durably queues and collects obsolete blobs.
-// Run periodically even when no clients are active. Failed deletions remain charged.
+// Run periodically even when no clients are active. Failed deletions remain
+// charged. A backlog larger than one pass is not an error: the next resumes it.
 func (s *Server) CollectGarbage(ctx context.Context) error {
-	gcctx := context.WithValue(ctx, scopeKey{}, Scope{GC: true})
-	return errors.Join(s.collect(gcctx), s.CompactTombstones(ctx))
+	return errors.Join(s.collect(ctx), s.CompactTombstones(ctx))
 }
 
 // writingLive is true while this authority is publishing the ticket, or while
@@ -126,6 +125,17 @@ func (s *Server) ticketReferences(m *Metadata, key string) bool {
 	return false
 }
 
+// fileReferences reports a live file row naming the blob. Nothing queues such
+// a blob, and deleting one would lose content, so it is checked anyway.
+func fileReferences(m *Metadata, folder, blob string) bool {
+	for _, row := range m.Files[folder] {
+		if !row.Deleted && row.BlobID == blob {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) maintenance(ctx context.Context) (func(), bool, error) {
 	g, ok := s.Meta.(interface {
 		tryMaintenance(context.Context) (func(), bool, error)
@@ -149,505 +159,21 @@ func (s *Server) RunGC(ctx context.Context, interval time.Duration) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			_ = s.CollectGarbage(ctx)
+			s.reportMaintenance(ctx, s.CollectGarbage(ctx))
 		}
 	}
-}
-
-func (s *Server) surveyCollect(ctx context.Context) (map[string]Garbage, map[string][]Ticket, map[string]bool, error) {
-	if db, ok := s.Meta.(*SQLiteMetaStore); ok {
-		return s.surveyCollectSQL(ctx, db)
-	}
-	pending := map[string]Garbage{}
-	expired := map[string][]Ticket{}
-	deleted := map[string]bool{}
-	e := s.Meta.Transaction(context.WithValue(ctx, scopeKey{}, Scope{GC: true, ReadOnly: true}), func(m *Metadata) error {
-		for id, f := range m.Folders {
-			if f.Deleted {
-				deleted[id] = true
-			}
-		}
-		liveBlob := map[string]bool{}
-		for _, t := range m.Tickets {
-			if s.writingLive(t) {
-				liveBlob[t.FolderID+"/"+t.BlobID] = true
-			}
-			if s.ticketStale(t, deleted[t.FolderID], m.Folders[t.FolderID].AuthEpoch) {
-				expired[t.FolderID] = append(expired[t.FolderID], t)
-			}
-		}
-		for key, g := range m.Garbage {
-			if liveBlob[key] || s.wakes.live(key) {
-				continue
-			}
-			pending[key] = g
-		}
-		return nil
-	})
-	return pending, expired, deleted, e
-}
-
-func (s *Server) surveyCollectSQL(ctx context.Context, db *SQLiteMetaStore) (map[string]Garbage, map[string][]Ticket, map[string]bool, error) {
-	folders := map[string]FolderRecord{}
-	rows, e := db.reads.QueryContext(ctx, "SELECT id, data FROM folders")
-	if e != nil {
-		return nil, nil, nil, e
-	}
-	for rows.Next() {
-		var id string
-		var data []byte
-		var f FolderRecord
-		if e = rows.Scan(&id, &data); e == nil {
-			e = json.Unmarshal(data, &f)
-		}
-		if e != nil {
-			rows.Close()
-			return nil, nil, nil, e
-		}
-		folders[id] = f
-	}
-	if e = rows.Err(); e != nil {
-		rows.Close()
-		return nil, nil, nil, e
-	}
-	rows.Close()
-	deleted := map[string]bool{}
-	for id, f := range folders {
-		if f.Deleted {
-			deleted[id] = true
-		}
-	}
-	expired := map[string][]Ticket{}
-	rows, e = db.reads.QueryContext(ctx, "SELECT data FROM tickets")
-	if e != nil {
-		return nil, nil, nil, e
-	}
-	for rows.Next() {
-		var data []byte
-		var t Ticket
-		if e = rows.Scan(&data); e == nil {
-			e = json.Unmarshal(data, &t)
-		}
-		if e != nil {
-			rows.Close()
-			return nil, nil, nil, e
-		}
-		if s.ticketStale(t, deleted[t.FolderID], folders[t.FolderID].AuthEpoch) {
-			expired[t.FolderID] = append(expired[t.FolderID], t)
-		}
-	}
-	if e = rows.Err(); e != nil {
-		rows.Close()
-		return nil, nil, nil, e
-	}
-	rows.Close()
-	// Garbage is paged by primary key during deletion. Decoding the whole
-	// backlog here used up the collect budget before a row was removed.
-	return map[string]Garbage{}, expired, deleted, nil
 }
 
 const maintenanceBatch = 128
 
-// Each garbage batch is its own transaction: the writer is released between
-// batches, and the delete is one statement rather than one round trip per blob.
-// SQLite pages 128 rows. A page of 512, then 256, held the writer past the
-// ceiling on a slow race-detector runner (269ms at 256). 128 stays under it
-// and still clears a 16k backlog inside the pass.
+// Garbage is read, confirmed, and deleted a page at a time. Each page's
+// transactions are its own, so the writer is released between pages.
 const garbageBatch = 64
-const garbagePage = 128
 
 func maintenanceScope(ctx context.Context, folder string, paths, tickets, garbage []string) context.Context {
 	return context.WithValue(ctx, scopeKey{}, Scope{Folder: folder, Paths: paths, Tickets: tickets, Garbage: garbage})
 }
 
-func (s *Server) collect(ctx context.Context) error {
-	release, ok, err := s.maintenance(ctx)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return nil
-	}
-	defer release()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	pending, expired, deleted, e := s.surveyCollect(ctx)
-	if e != nil {
-		return e
-	}
-	for folder, tickets := range expired {
-		for len(tickets) > 0 {
-			batch := tickets[:min(len(tickets), maintenanceBatch)]
-			tickets = tickets[len(batch):]
-			ids, blobs := []string{}, []string{}
-			for _, t := range batch {
-				ids = append(ids, t.ID)
-				blobs = append(blobs, folder+"/"+t.BlobID)
-			}
-			var staged map[string]Garbage
-			e = s.Meta.Transaction(maintenanceScope(ctx, folder, []string{}, ids, blobs), func(m *Metadata) error {
-				// A failed attempt must not keep blobs it did not retire.
-				next := map[string]Garbage{}
-				for tid, t := range m.Tickets {
-					// A retry may have renewed it since the survey. Completed publications
-					// remain charged until this durable retirement succeeds.
-					if !s.ticketStale(t, m.Folders[folder].Deleted, m.Folders[folder].AuthEpoch) {
-						continue
-					}
-					s.retireTicket(m, t)
-					delete(m.Tickets, tid)
-					key := folder + "/" + t.BlobID
-					g, ok := m.Garbage[key]
-					if !ok || s.garbageHeld(g) || s.writingLive(t) {
-						continue
-					}
-					g.Writing = false
-					m.Garbage[key] = g
-					next[key] = g
-				}
-				staged = next
-				return nil
-			})
-			if e != nil {
-				return e
-			}
-			for key, g := range staged {
-				pending[key] = g
-			}
-		}
-	}
-	// Folder deletion is acknowledged before any row scan. Retirement work is
-	// bounded per pass and transfers the complete row charge to cleanup.
-	for folder := range deleted {
-		rows, e := s.maintenanceRows(ctx, folder, false, 512)
-		if e != nil {
-			return e
-		}
-		for len(rows) > 0 {
-			batch := rows[:min(len(rows), maintenanceBatch)]
-			rows = rows[len(batch):]
-			paths, blobs := []string{}, []string{}
-			for _, row := range batch {
-				paths = append(paths, row.PathID)
-				if row.BlobID != "" {
-					blobs = append(blobs, folder+"/"+row.BlobID)
-				}
-			}
-			var staged map[string]Garbage
-			e = s.Meta.Transaction(maintenanceScope(ctx, folder, paths, []string{}, blobs), func(m *Metadata) error {
-				next := map[string]Garbage{}
-				if !m.Folders[folder].Deleted {
-					staged = next
-					return nil
-				}
-				for pid, row := range m.Files[folder] {
-					if row.BlobID != "" {
-						key := folder + "/" + row.BlobID
-						g := Garbage{FolderID: folder, BlobID: row.BlobID, Owner: m.Folders[folder].Folder.Owner, Size: rowBytes(row)}
-						m.Garbage[key] = g
-						next[key] = g
-					}
-					delete(m.Files[folder], pid)
-				}
-				staged = next
-				return nil
-			})
-			if e != nil {
-				return e
-			}
-			for key, g := range staged {
-				pending[key] = g
-			}
-		}
-	}
-	var errs []error
-	if db, ok := s.Meta.(*SQLiteMetaStore); ok {
-		if e = s.collectGarbagePages(ctx, db, &errs); e != nil {
-			return e
-		}
-	} else if e = s.collectLoadedGarbage(ctx, pending, &errs); e != nil {
-		return e
-	}
-	// Tombstones retain their existing blob charge until physical deletion.
-	rows, e := s.maintenanceRows(ctx, "", true, 0)
-	if e != nil {
-		return errors.Join(append(errs, e)...)
-	}
-	groupsRows := map[string][]Row{}
-	for _, row := range rows {
-		groupsRows[row.FolderID] = append(groupsRows[row.FolderID], row)
-	}
-	for folder, rows := range groupsRows {
-		for len(rows) > 0 {
-			batch := rows[:min(len(rows), maintenanceBatch)]
-			rows = rows[len(batch):]
-			collected := map[string]Row{}
-			paths := []string{}
-			for _, row := range batch {
-				_, de := bounded(ctx, func(c context.Context) (struct{}, error) { return struct{}{}, s.Blobs.Delete(c, folder, row.BlobID) })
-				if de != nil && !errors.Is(de, os.ErrNotExist) {
-					errs = append(errs, de)
-					continue
-				}
-				collected[row.PathID] = row
-				paths = append(paths, row.PathID)
-			}
-			if len(paths) == 0 {
-				continue
-			}
-			e = s.Meta.Transaction(maintenanceScope(ctx, folder, paths, []string{}, []string{}), func(m *Metadata) error {
-				for pid, row := range collected {
-					current, ok := m.Files[folder][pid]
-					if ok && current.Deleted && current.BlobID == row.BlobID {
-						current.BlobID = ""
-						current.SealedSize = 0
-						// Keep authenticated tombstone metadata until compaction.
-						m.Files[folder][pid] = current
-					}
-				}
-				return nil
-			})
-			if e != nil {
-				return errors.Join(append(errs, e)...)
-			}
-		}
-	}
-	for folder := range deleted {
-		// The packed snapshot is derived and uncharged. It goes before the
-		// folder record, which is what keeps this cleanup scheduled.
-		if e = s.deleteSnapshot(ctx, folder); e != nil {
-			errs = append(errs, e)
-			continue
-		}
-		e = s.Meta.Transaction(maintenanceScope(ctx, folder, []string{}, []string{}, []string{}), func(m *Metadata) error {
-			f, ok := m.Folders[folder]
-			if !ok || !f.Deleted {
-				return nil
-			}
-			u := usage(m, folder)
-			if u.Rows == 0 && u.GarbageRows == 0 && u.ReservedRows == 0 {
-				delete(m.Folders, folder)
-			}
-			return nil
-		})
-		if e != nil {
-			errs = append(errs, e)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// collectGarbagePages walks the garbage primary key. Each page deletes blobs
-// outside the writer, then one transaction drops those rows and their usage.
-func (s *Server) collectGarbagePages(ctx context.Context, db *SQLiteMetaStore, errs *[]error) error {
-	var after string
-	for {
-		if e := ctx.Err(); e != nil {
-			return errors.Join(append(*errs, e)...)
-		}
-		rows, e := db.reads.QueryContext(ctx, `SELECT id, folder, writing FROM garbage WHERE id>? ORDER BY id LIMIT ?`, after, garbagePage)
-		if e != nil {
-			return errors.Join(append(*errs, e)...)
-		}
-		type item struct {
-			id, folder string
-			writing    int64
-		}
-		page := make([]item, 0, garbagePage)
-		for rows.Next() {
-			var it item
-			if e = rows.Scan(&it.id, &it.folder, &it.writing); e != nil {
-				rows.Close()
-				return errors.Join(append(*errs, e)...)
-			}
-			page = append(page, it)
-		}
-		e = rows.Err()
-		rows.Close()
-		if e != nil {
-			return errors.Join(append(*errs, e)...)
-		}
-		if len(page) == 0 {
-			return nil
-		}
-		after = page[len(page)-1].id
-		byFolder := map[string][]string{}
-		var stopped error
-		for _, it := range page {
-			if e = ctx.Err(); e != nil {
-				*errs = append(*errs, e)
-				stopped = e
-				break
-			}
-			if it.writing != 0 && s.wakes.live(it.id) {
-				continue
-			}
-			blob := ""
-			if len(it.id) == 65 && it.id[32] == '/' && it.id[:32] == it.folder {
-				blob = it.id[33:]
-			}
-			// A row stays charged until its blob delete succeeds. Missing blobs are success.
-			if !validID(it.folder) || !validID(blob) {
-				*errs = append(*errs, ErrInvalid)
-				continue
-			}
-			if de := s.Blobs.Delete(ctx, it.folder, blob); de != nil && !errors.Is(de, os.ErrNotExist) {
-				*errs = append(*errs, de)
-				continue
-			}
-			byFolder[it.folder] = append(byFolder[it.folder], it.id)
-		}
-		for folder, ids := range byFolder {
-			if e = db.deleteGarbageBatch(ctx, folder, ids, s.wakes.live); e != nil {
-				return errors.Join(append(*errs, e)...)
-			}
-		}
-		if stopped != nil {
-			return errors.Join(*errs...)
-		}
-	}
-}
-
-func (s *Server) collectLoadedGarbage(ctx context.Context, pending map[string]Garbage, errs *[]error) error {
-	groups := map[string][]Garbage{}
-	for _, g := range pending {
-		groups[g.FolderID] = append(groups[g.FolderID], g)
-	}
-	for folder, garbage := range groups {
-		for len(garbage) > 0 {
-			if e := ctx.Err(); e != nil {
-				return errors.Join(append(*errs, e)...)
-			}
-			batch := garbage[:min(len(garbage), garbageBatch)]
-			garbage = garbage[len(batch):]
-			ids := make([]string, 0, len(batch))
-			for _, g := range batch {
-				ids = append(ids, folder+"/"+g.BlobID)
-			}
-			// Confirm against the committed rows before any blob delete. The
-			// lease is checked here, and again immediately before Delete.
-			var doomed []Garbage
-			e := s.Meta.Transaction(maintenanceScope(ctx, folder, nil, nil, ids), func(m *Metadata) error {
-				next := []Garbage{}
-				for _, id := range ids {
-					g, ok := m.Garbage[id]
-					if !ok || s.garbageHeld(g) || s.ticketReferences(m, id) {
-						continue
-					}
-					next = append(next, g)
-				}
-				doomed = next
-				return nil
-			})
-			if serializationFailure(e) {
-				continue
-			}
-			if e != nil {
-				return errors.Join(append(*errs, e)...)
-			}
-			collected := map[string]bool{}
-			drop := []string{}
-			for _, g := range doomed {
-				if e := ctx.Err(); e != nil {
-					*errs = append(*errs, e)
-					break
-				}
-				key := folder + "/" + g.BlobID
-				if s.garbageHeld(g) || s.wakes.live(key) {
-					continue
-				}
-				if de := s.Blobs.Delete(ctx, folder, g.BlobID); de != nil && !errors.Is(de, os.ErrNotExist) {
-					*errs = append(*errs, de)
-					continue
-				}
-				collected[key] = true
-				drop = append(drop, key)
-			}
-			if len(drop) == 0 {
-				continue
-			}
-			// A batch that loses a serializable race stays charged for the next
-			// pass. Stopping here would abandon the rest of the backlog.
-			e = s.Meta.Transaction(maintenanceScope(ctx, folder, nil, nil, drop), func(m *Metadata) error {
-				for key := range collected {
-					g, ok := m.Garbage[key]
-					if !ok || s.garbageHeld(g) || s.ticketReferences(m, key) || s.wakes.live(key) {
-						continue
-					}
-					delete(m.Garbage, key)
-				}
-				return nil
-			})
-			if serializationFailure(e) {
-				continue
-			}
-			if e != nil {
-				return errors.Join(append(*errs, e)...)
-			}
-		}
-	}
-	return nil
-}
-
-func (s *Server) blobLeased(m *Metadata, key string) bool {
-	for _, t := range m.Tickets {
-		if t.FolderID+"/"+t.BlobID == key && s.writingLive(t) {
-			return true
-		}
-	}
-	return false
-}
-
-// Selection stays on WAL readers; no unrelated rows enter a write transaction.
-func (s *Server) maintenanceRows(ctx context.Context, folder string, tombstones bool, count int) ([]Row, error) {
-	out := []Row{}
-	if pg, ok := s.Meta.(*PostgresMetaStore); ok {
-		return pg.selectFiles(ctx, folder, tombstones, count)
-	}
-	if db, ok := s.Meta.(*SQLiteMetaStore); ok {
-		query := "SELECT data FROM files WHERE 1=1"
-		args := []any{}
-		if folder != "" {
-			query += " AND folder=?"
-			args = append(args, folder)
-		}
-		if tombstones {
-			query += ` AND json_extract(data,'$.Deleted')=1 AND json_extract(data,'$.BlobID')!=''`
-		}
-		if count > 0 {
-			query += " LIMIT ?"
-			args = append(args, count)
-		}
-		rows, e := db.reads.QueryContext(ctx, query, args...)
-		if e != nil {
-			return nil, e
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var b []byte
-			var row Row
-			if e = rows.Scan(&b); e == nil {
-				e = json.Unmarshal(b, &row)
-			}
-			if e != nil {
-				return nil, e
-			}
-			out = append(out, row)
-		}
-		return out, rows.Err()
-	}
-	e := s.Meta.Transaction(context.WithValue(ctx, scopeKey{}, Scope{ReadOnly: true, Folder: folder}), func(m *Metadata) error {
-		for _, rows := range m.Files {
-			for _, r := range rows {
-				if (!tombstones || r.Deleted && r.BlobID != "") && (count == 0 || len(out) < count) {
-					out = append(out, r)
-				}
-			}
-		}
-		return nil
-	})
-	return out, e
-}
 func (s *Server) renew(ctx context.Context, p Principal, id, tid string) error {
 	ctx = context.WithValue(ctx, noFilesKey{}, true)
 	t, e := s.ticket(ctx, p, id, tid)
@@ -806,7 +332,8 @@ func (s *Server) RecoverUploads(ctx context.Context) error {
 // maintenance lease or skips. An in-flight upload is not a reason to wait.
 // This process's publication is visible through wakes.live, and another
 // authority's lease stays charged until it expires. SQLite remains one
-// process per database file.
+// process per database file. A failed recovery or pass is reported through
+// MaintenanceError and retried; Run returns only when ctx ends, or ErrBusy.
 func (s *Server) Run(ctx context.Context, interval time.Duration) error {
 	s.wakes.mu.Lock()
 	if s.wakes.running {
@@ -816,8 +343,6 @@ func (s *Server) Run(ctx context.Context, interval time.Duration) error {
 	s.wakes.running = true
 	s.wakes.mu.Unlock()
 	defer func() { s.wakes.mu.Lock(); s.wakes.running = false; s.wakes.mu.Unlock() }()
-	if e := s.RecoverUploads(ctx); e != nil {
-		return e
-	}
+	s.reportMaintenance(ctx, s.RecoverUploads(ctx))
 	return s.RunGC(ctx, interval)
 }

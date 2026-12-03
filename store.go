@@ -54,6 +54,9 @@ func (m *MetaStore) Close() error { return m.store.Close() }
 // Besides hexadecimal blob IDs, stores must accept the reserved key "snapshot"
 // for a folder's replaceable packed file list. The authority deletes it before
 // replacement; it is derived data and is excluded from quota.
+// A Delete error that fails one blob does not stop a maintenance pass. One that
+// exposes HTTPStatusCode() int with 429 or 5xx, as the AWS SDK's do, or that
+// wraps context.DeadlineExceeded, ends the pass's deletes until the next pass.
 type BlobStore interface {
 	Put(context.Context, string, string, io.Reader) (int64, error)
 	Open(context.Context, string, string) (io.ReadCloser, error)

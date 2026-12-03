@@ -74,6 +74,11 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, tick
 	var e error
 	m := newMetadata()
 	old := map[string]map[string][]byte{}
+	// The expression each dialect's files_blob index is built on.
+	blobColumn := "json_extract(data,'$.BlobID')"
+	if ticketPathsInGo {
+		blobColumn = "ds_file_blob(data)"
+	}
 	for _, table := range []string{"folders", "grants", "files", "tickets", "garbage"} {
 		old[table] = map[string][]byte{}
 		q := "SELECT id,data FROM " + table
@@ -84,8 +89,18 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, tick
 			q = "SELECT folder || '/' || principal,data FROM grants"
 		}
 		var args []any
+		selectBlobs := func(blobs []string) {
+			if len(blobs) == 0 {
+				q += " AND FALSE"
+				return
+			}
+			q += " AND " + blobColumn + " IN (" + strings.TrimSuffix(strings.Repeat("?,", len(blobs)), ",") + ")"
+			for _, blob := range blobs {
+				args = append(args, blob)
+			}
+		}
 		if scope, ok := ctx.Value(scopeKey{}).(Scope); ok {
-			m.filesLoaded = !scope.NoFiles && !scope.GC && scope.Paths == nil
+			m.filesLoaded = !scope.NoFiles && scope.Paths == nil && scope.Blobs == nil
 			filter := "id=?"
 			args = []any{scope.Folder}
 			if scope.Folder == "" {
@@ -101,12 +116,7 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, tick
 					args = nil
 				}
 			}
-			if scope.GC {
-				args = nil
-				if table == "files" {
-					q += " WHERE FALSE"
-				}
-			} else if scope.NoFiles && table == "files" {
+			if scope.NoFiles && table == "files" {
 				q += " WHERE FALSE"
 				args = nil
 			} else if table == "folders" {
@@ -123,11 +133,14 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, tick
 						}
 					}
 				}
+				if scope.Blobs != nil {
+					selectBlobs(scope.Blobs)
+				}
 			} else {
 				q += ` WHERE folder IN (SELECT id FROM folders WHERE ` + filter + ")"
 			}
 		}
-		if scoped && !scope.GC && (table == "tickets" || table == "garbage") {
+		if scoped && (table == "tickets" || table == "garbage") {
 			ids := scope.Tickets
 			if table == "garbage" {
 				ids = scope.Garbage
@@ -142,6 +155,10 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, tick
 						args = append(args, pid)
 					}
 				}
+			}
+			if table == "tickets" && scope.Blobs != nil && ids == nil {
+				m.transfersPartial = true
+				selectBlobs(scope.Blobs)
 			}
 			if ids != nil {
 				m.transfersPartial = true
@@ -246,44 +263,19 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, tick
 	for _, g := range m.Garbage {
 		keys[principalKey(g.Owner)] = true
 	}
-	if scoped && scope.GC {
-		rows, qe := tx.QueryContext(ctx, "SELECT id,data FROM accounts")
-		if qe != nil {
-			return nil, qe
+	for key := range keys {
+		var data []byte
+		e = tx.QueryRowContext(ctx, "SELECT data FROM accounts WHERE id=?", key).Scan(&data)
+		if e != nil && !errors.Is(e, sql.ErrNoRows) {
+			return nil, e
 		}
-		for rows.Next() {
-			var key string
-			var data []byte
-			var a Account
-			if qe = rows.Scan(&key, &data); qe == nil {
-				qe = json.Unmarshal(data, &a)
-			}
-			if qe != nil {
-				rows.Close()
-				return nil, qe
-			}
-			m.Accounts[key] = a
-		}
-		qe = rows.Err()
-		rows.Close()
-		if qe != nil {
-			return nil, qe
-		}
-	} else {
-		for key := range keys {
-			var data []byte
-			e = tx.QueryRowContext(ctx, "SELECT data FROM accounts WHERE id=?", key).Scan(&data)
-			if e != nil && !errors.Is(e, sql.ErrNoRows) {
+		var a Account
+		if len(data) > 0 {
+			if e = json.Unmarshal(data, &a); e != nil {
 				return nil, e
 			}
-			var a Account
-			if len(data) > 0 {
-				if e = json.Unmarshal(data, &a); e != nil {
-					return nil, e
-				}
-			}
-			m.Accounts[key] = a
 		}
+		m.Accounts[key] = a
 	}
 	beforeAccounts := make(map[string]Account, len(m.Accounts))
 	for k, a := range m.Accounts {

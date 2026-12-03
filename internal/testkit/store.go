@@ -15,7 +15,7 @@ import (
 
 // EngineStore is the private metadata store tests share across backends.
 type EngineStore interface {
-	Transaction(context.Context, func(*engine.Metadata) error) error
+	engine.MetaStore
 	Close() error
 }
 

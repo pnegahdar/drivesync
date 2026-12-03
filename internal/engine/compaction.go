@@ -2,10 +2,10 @@ package engine
 
 import (
 	"context"
-	"time"
+	"errors"
 )
 
-// CompactTombstones selects on the read pool and retires bounded path batches.
+// CompactTombstones retires old empty tombstones a page at a time.
 func (s *Server) CompactTombstones(ctx context.Context) error {
 	if s.TombstoneTTL <= 0 {
 		return nil
@@ -18,77 +18,60 @@ func (s *Server) CompactTombstones(ctx context.Context) error {
 		return nil
 	}
 	defer release()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	phase, cancel := s.phase(ctx)
 	defer cancel()
 	cutoff := s.now().Add(-s.TombstoneTTL).UnixNano()
-	candidates := map[string][]string{}
-	if pg, ok := s.Meta.(*PostgresMetaStore); ok {
-		var e error
-		candidates, e = pg.emptyTombstones(ctx, cutoff)
-		if e != nil {
-			return e
-		}
-	} else if db, ok := s.Meta.(*SQLiteMetaStore); ok {
-		rows, e := db.reads.QueryContext(ctx, `SELECT folder,path FROM files WHERE json_extract(data,'$.Deleted')=1 AND json_extract(data,'$.BlobID')='' AND json_extract(data,'$.DeletedAt')>0 AND json_extract(data,'$.DeletedAt')<?`, cutoff)
-		if e != nil {
-			return e
-		}
-		for rows.Next() {
-			var folder, pid string
-			if e = rows.Scan(&folder, &pid); e != nil {
-				rows.Close()
-				return e
+	var failed failures
+	e := sweep(phase, &s.cursors.compactable,
+		func(after, until tombstoneKey) ([]tombstone, error) {
+			return s.Meta.tombstonePage(phase, after, until, cutoff, maintenanceBatch)
+		},
+		func(t tombstone) tombstoneKey { return t.tombstoneKey },
+		func(page []tombstone) error {
+			candidates := map[string][]string{}
+			for _, t := range page {
+				candidates[t.folder] = append(candidates[t.folder], t.path)
 			}
-			candidates[folder] = append(candidates[folder], pid)
-		}
-		e = rows.Err()
-		rows.Close()
-		if e != nil {
-			return e
-		}
-	} else {
-		e := s.Meta.Transaction(context.WithValue(ctx, scopeKey{}, Scope{ReadOnly: true}), func(m *Metadata) error {
-			for folder, rows := range m.Files {
-				for pid, row := range rows {
-					if row.Deleted && row.BlobID == "" && row.DeletedAt > 0 && row.DeletedAt < cutoff {
-						candidates[folder] = append(candidates[folder], pid)
-					}
+			for folder, paths := range candidates {
+				if phase.Err() != nil {
+					return errPhaseOver
 				}
+				e := s.compact(phase, folder, paths, cutoff)
+				if e != nil && phase.Err() != nil {
+					return e
+				}
+				if e != nil {
+					failed.add(e)
+					continue
+				}
+				s.notify(folder)
 			}
 			return nil
 		})
-		if e != nil {
-			return e
-		}
+	if !errors.Is(e, errPhaseOver) {
+		failed.add(e)
 	}
-	for folder, paths := range candidates {
-		for len(paths) > 0 {
-			batch := paths[:min(len(paths), maintenanceBatch)]
-			paths = paths[len(batch):]
-			e := s.Meta.Transaction(maintenanceScope(ctx, folder, batch, []string{}, []string{}), func(m *Metadata) error {
-				f, ok := m.Folders[folder]
-				if !ok || f.Deleted {
-					return nil
-				}
-				changed := false
-				for pid, row := range m.Files[folder] {
-					if row.Deleted && row.BlobID == "" && row.DeletedAt > 0 && row.DeletedAt < cutoff {
-						delete(m.Files[folder], pid)
-						f.Folder.Horizon = max(f.Folder.Horizon, row.Version)
-						changed = true
-					}
-				}
-				if changed {
-					f.Folder.Version++
-					m.Folders[folder] = f
-				}
-				return nil
-			})
-			if e != nil {
-				return e
+	return failed.join()
+}
+
+func (s *Server) compact(ctx context.Context, folder string, paths []string, cutoff int64) error {
+	return s.Meta.Transaction(maintenanceScope(ctx, folder, paths, []string{}, []string{}), func(m *Metadata) error {
+		f, ok := m.Folders[folder]
+		if !ok || f.Deleted {
+			return nil
+		}
+		changed := false
+		for pid, row := range m.Files[folder] {
+			if row.Deleted && row.BlobID == "" && row.DeletedAt > 0 && row.DeletedAt < cutoff {
+				delete(m.Files[folder], pid)
+				f.Folder.Horizon = max(f.Folder.Horizon, row.Version)
+				changed = true
 			}
-			s.notify(folder)
 		}
-	}
-	return nil
+		if changed {
+			f.Folder.Version++
+			m.Folders[folder] = f
+		}
+		return nil
+	})
 }

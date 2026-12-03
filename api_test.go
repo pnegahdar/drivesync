@@ -273,3 +273,26 @@ func TestOptionsAndPublicLimitError(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestMaintenanceErrorReachesTheCaller(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	meta, e := OpenSQLiteMetaStore(filepath.Join(t.TempDir(), "meta.sqlite"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	meta.Close()
+	var reported error
+	s := NewServer(meta, NewMemoryBlobStore(), ServerOptions{MaintenanceError: func(e error) {
+		if reported == nil {
+			reported = e
+		}
+		cancel()
+	}})
+	if e := s.Run(ctx); !errors.Is(e, context.Canceled) {
+		t.Fatalf("Run returned %v", e)
+	}
+	if reported == nil {
+		t.Fatal("the failure was not reported")
+	}
+}

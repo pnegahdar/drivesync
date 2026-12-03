@@ -58,10 +58,12 @@ Support pure-Go Linux and macOS builds. Security takes priority over convenience
   and generic owner-quota failures. Saturate accounting and cap request sizes.
 - Charge sealed metadata, the fixed row cost, tombstones, and queued garbage.
   Enforce owner row budgets with folder-scoped queries and transactional owner
-  counters. Collect garbage in the background. Keep an in-flight publication
-  charged until it finishes. Cancelling an unused ticket charges nothing.
-  Persist cleanup before freeing a physical blob. Collect cancelled and expired
-  uploads and their staging files.
+  counters. Collect garbage in the background. Read maintenance work a page at a
+  time from a saved position, never a whole table. Confirm garbage against
+  committed leases, tickets, and live rows before deleting its blob. Keep an
+  in-flight publication charged until it finishes. Cancelling an unused ticket
+  charges nothing. Persist cleanup before freeing a physical blob. Collect
+  cancelled and expired uploads and their staging files.
 - Preserve busy paths. Retry only actual compare-and-swap losers. Commit renames
   atomically. A full-folder rename stays local and pending, and does not delete
   the old remote path. Quarantine unreadable or unauthenticated rows without

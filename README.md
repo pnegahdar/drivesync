@@ -40,7 +40,10 @@ mux.Handle("/drives/", http.StripPrefix("/drives", srv.Handler(auth)))
 ```
 
 `Run` recovers interrupted uploads, expires reservations, collects garbage, and
-compacts tombstones. Cancel it and wait before closing the stores.
+compacts tombstones. A failed pass is retried, and `ServerOptions.MaintenanceError`
+receives its error; `Run` returns only when its context ends, or `ErrBusy` when
+one is already active. A backlog larger than one pass is resumed by the next.
+Cancel it and wait before closing the stores.
 
 On a client node, or with `srv.Client(principal)` inside the authority process:
 

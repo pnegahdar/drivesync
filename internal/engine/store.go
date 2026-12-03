@@ -65,6 +65,7 @@ func newMetadata() *Metadata {
 // Private account totals must not require account-wide rows.
 type MetaStore interface {
 	Transaction(context.Context, func(*Metadata) error) error
+	maintenancePages
 }
 
 // SQLiteMetaStore stores one durable SQL row per folder, file and reservation.
@@ -173,19 +174,19 @@ func (s *SQLiteMetaStore) Close() error {
 
 // Scope describes the records needed by a metadata transaction. Folder operations
 // select only Folder and its primary owner counter; an empty Folder lists visible
-// definitions or creates one. GC is an explicit maintenance scope. A nonnil
-// Paths selects only those file rows (empty means none); nil loads all unless
-// NoFiles/GC is set. ReadOnly callbacks are read snapshots without accounting
-// updates or a writer lock.
+// definitions or creates one. A nonnil Paths selects only those file rows
+// (empty means none); nil loads all unless NoFiles is set. A nonnil Blobs
+// selects only the file rows and tickets naming those blobs. ReadOnly callbacks
+// are read snapshots without accounting updates or a writer lock.
 type Scope struct {
 	TicketPaths []string
 	Principal   Principal
 	Folder      string
 	Create      bool
-	GC          bool
 	NoFiles     bool
 	ReadOnly    bool
 	Paths       []string
+	Blobs       []string
 	Tickets     []string
 	Garbage     []string
 	Write       bool

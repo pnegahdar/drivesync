@@ -19,8 +19,13 @@ type Server struct {
 	ReservationTTL time.Duration
 	Now            func() time.Time
 	wakes          *notifications
-	waitDeadline   time.Duration // how long the HTTP transport holds an unchanged poll
-	TombstoneTTL   time.Duration
+	// MaintenanceError, when set, receives each failed maintenance pass.
+	MaintenanceError func(error)
+	// phase bounds one phase of a pass; tests end it themselves.
+	phase        func(context.Context) (context.Context, context.CancelFunc)
+	cursors      maintenanceCursors
+	waitDeadline time.Duration // how long the HTTP transport holds an unchanged poll
+	TombstoneTTL time.Duration
 	// writerID marks leases this authority publishes. Another authority,
 	// including one in the same process, leaves that lease alone until it
 	// expires. This authority retires its own ticket once publication ends.
@@ -32,7 +37,7 @@ type Server struct {
 }
 
 func NewServer(meta MetaStore, blobs BlobStore) *Server {
-	s := &Server{Meta: meta, Blobs: blobs, ReservationTTL: 5 * time.Minute, Now: time.Now, wakes: newNotifications(), waitDeadline: 25 * time.Second, TombstoneTTL: 30 * 24 * time.Hour, writerID: randomID()}
+	s := &Server{Meta: meta, Blobs: blobs, ReservationTTL: 5 * time.Minute, Now: time.Now, wakes: newNotifications(), waitDeadline: 25 * time.Second, phase: maintenancePhase, TombstoneTTL: 30 * 24 * time.Hour, writerID: randomID()}
 	if source, ok := meta.(NotificationSource); ok {
 		s.wakes = source.Notifications()
 	}
