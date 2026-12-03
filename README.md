@@ -168,8 +168,10 @@ Usage is sealed bytes, live entries, and reserved bytes.
 
 macOS and Linux are supported, including `CGO_ENABLED=0`. macOS watches the
 tree with FSEvents through purego. Linux uses inotify. Both debounce for 150 ms
-and rescan periodically. kqueue is not used. Other operating systems are not
-supported.
+and rescan periodically. A rescan with nothing to upload contacts the authority
+only when the folder's long poll reports a newer version or anything is in
+doubt, and at least every five minutes. `Sync` always contacts it. kqueue is not
+used. Other operating systems are not supported.
 
 ## How it works
 

@@ -93,11 +93,7 @@ func (s *Server) snapshotThreshold() int64 {
 
 // snapshotAccess authorizes exactly like Changes.
 func (s *Server) snapshotAccess(ctx context.Context, p Principal, id string) error {
-	if reader, ok := s.Meta.(versionReader); ok {
-		_, e := reader.folderVersion(ctx, p, id)
-		return e
-	}
-	_, e := s.GetFolder(ctx, p, id)
+	_, e := s.folderVersion(ctx, p, id)
 	return e
 }
 

@@ -145,6 +145,12 @@ type Replica struct {
 	cancel            context.CancelFunc
 	done              chan struct{}
 	wake              chan struct{}
+	remote            remoteState // guarded by mu
+	fullInterval      time.Duration
+	now               func() time.Time
+	after             func(time.Duration) <-chan time.Time
+	writable          bool      // the role the last GetFolder answered, under syncMu
+	lastFull          time.Time // when the last successful full check began, under syncMu
 	watcherClose      func()
 	closed            sync.Once
 }
@@ -277,7 +283,7 @@ func Attach(ctx context.Context, c Client, id string, k FolderKey, dir string, o
 		}
 	}
 	rctx, cancel := context.WithCancel(context.Background())
-	r := &Replica{missingDeferred: map[string]uint64{}, tombstones: map[string]uint64{}, retryAt: map[string]time.Time{}, session: session, quarantine: map[string]Row{}, ignoredRows: map[string]Row{}, retryRows: map[string]Row{}, blockedLocal: map[string]bool{}, client: c, folder: id, key: k, dir: dir, opts: o, root: root, db: db, lock: lock, index: map[string]IndexEntry{}, byID: map[[32]byte]string{}, byLocal: map[string]string{}, byFold: map[string]string{}, rejected: map[string]Rejection{}, ctx: rctx, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1)}
+	r := &Replica{missingDeferred: map[string]uint64{}, tombstones: map[string]uint64{}, retryAt: map[string]time.Time{}, session: session, quarantine: map[string]Row{}, ignoredRows: map[string]Row{}, retryRows: map[string]Row{}, blockedLocal: map[string]bool{}, client: c, folder: id, key: k, dir: dir, opts: o, root: root, db: db, lock: lock, index: map[string]IndexEntry{}, byID: map[[32]byte]string{}, byLocal: map[string]string{}, byFold: map[string]string{}, rejected: map[string]Rejection{}, ctx: rctx, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1), fullInterval: fullCheckInterval, now: time.Now, after: time.After}
 	r.downloadSlots = make(chan struct{}, o.Downloads)
 	r.stagingChanged = make(chan struct{})
 	if _, me := os.Lstat(filepath.Join(dir, rootMarker)); errors.Is(me, os.ErrNotExist) {
@@ -478,6 +484,7 @@ func (r *Replica) Close() error {
 }
 func (r *Replica) RetryRejected() {
 	r.syncMu.Lock()
+	r.requireFull()
 	r.allowMassDelete = true
 	if r.validRoot() != nil {
 		if e := r.rebindRoot(); e != nil {
@@ -501,6 +508,7 @@ func (r *Replica) RetryRejected() {
 func (r *Replica) listen(v uint64) {
 	for {
 		n, e := r.client.Wait(r.ctx, r.folder, v)
+		r.noteWait(v, n, e)
 		if e != nil {
 			if r.ctx.Err() != nil {
 				return
@@ -509,7 +517,7 @@ func (r *Replica) listen(v uint64) {
 			select {
 			case <-r.ctx.Done():
 				return
-			case <-time.After(func() time.Duration {
+			case <-r.after(func() time.Duration {
 				if errors.Is(e, ErrWaitLimit) {
 					return 5 * time.Second
 				}
@@ -518,7 +526,12 @@ func (r *Replica) listen(v uint64) {
 			}
 			continue
 		}
+		// A poll that ended unchanged is not news. Rescans stay on their timer.
+		newer := n > v
 		v = n
+		if !newer {
+			continue
+		}
 		select {
 		case r.wake <- struct{}{}:
 		default:
@@ -529,13 +542,13 @@ func (r *Replica) run() {
 	defer close(r.done)
 	ticker := time.NewTicker(r.opts.RescanInterval)
 	defer ticker.Stop()
-	_ = r.Sync(r.ctx)
+	_ = r.syncPass(r.ctx, true)
 	for {
 		select {
 		case <-r.ctx.Done():
 			return
 		case <-ticker.C:
-			_ = r.Sync(r.ctx)
+			_ = r.syncPass(r.ctx, true)
 		case <-r.wake:
 			timer := time.NewTimer(r.opts.Debounce)
 		debounce:
@@ -556,7 +569,7 @@ func (r *Replica) run() {
 					break debounce
 				}
 			}
-			_ = r.Sync(r.ctx)
+			_ = r.syncPass(r.ctx, true)
 		}
 	}
 }
@@ -824,7 +837,11 @@ func (r *Replica) inspectStat(dir *os.Root, name, p, local string, before os.Fil
 func sameFile(v LocalFile, i IndexEntry) bool {
 	return !i.Deleted && v.Hash == i.hashString() && v.Directory == i.Directory && v.Mode&0100 == i.Mode&0100
 }
-func (r *Replica) Sync(ctx context.Context) error {
+
+// Sync always asks the authority, so it returns caught up with every change
+// committed before the call. Only the run loop may rely on its listener.
+func (r *Replica) Sync(ctx context.Context) error { return r.syncPass(ctx, false) }
+func (r *Replica) syncPass(ctx context.Context, background bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(r.ctx, cancel)
 	defer func() { stop(); cancel() }()
@@ -834,7 +851,8 @@ func (r *Replica) Sync(ctx context.Context) error {
 	if e := r.ctx.Err(); e != nil {
 		return e
 	}
-	e := r.sync(ctx)
+	started, required := r.wallNow(), r.takeFull()
+	checked, e := r.sync(ctx, background, required)
 	if e != nil {
 		r.addError(e)
 	}
@@ -851,34 +869,37 @@ func (r *Replica) Sync(ctx context.Context) error {
 		e = pe
 		r.addError(pe)
 	}
+	if e != nil {
+		r.requireFull()
+	} else if checked {
+		r.lastFull = started
+	}
 	tightenState(r.opts.StateDir)
 	return e
 }
-func (r *Replica) sync(ctx context.Context) error {
+
+// sync reports whether it checked the folder and its changes with the authority.
+func (r *Replica) sync(ctx context.Context, background, required bool) (checked bool, err error) {
 	if e := r.validRoot(); e != nil {
 		if r.reopenSameRoot() != nil {
-			return e
+			return checked, e
 		}
 		if e = r.validRoot(); e != nil {
-			return e
+			return checked, e
 		}
 	}
 	if e := r.prepareGuides(); e != nil {
-		return e
+		return checked, e
 	}
 	rules, re := r.readRules()
 	if re != nil {
-		return re
+		return checked, re
 	}
 	if rules == nil {
 		rules = []string{}
 	}
 	r.ruleSnap = rules
 	defer func() { r.ruleSnap = nil }()
-	folder, e := r.client.GetFolder(ctx, r.folder)
-	if e != nil {
-		return e
-	}
 	var firstError error
 	record := func(e error) {
 		if e != nil {
@@ -888,17 +909,27 @@ func (r *Replica) sync(ctx context.Context) error {
 			}
 		}
 	}
-	writable := folder.Role == Owner || folder.Role == Writer
-	pullErr := r.pull(ctx, nil)
-	record(pullErr)
-	if errors.Is(pullErr, errPullIndex) {
-		return pullErr
+	if required || !background || r.fullDue() || !r.current() {
+		folder, e := r.client.GetFolder(ctx, r.folder)
+		if e != nil {
+			return false, e
+		}
+		r.writable = folder.Role == Owner || folder.Role == Writer
+		checked = true
+		pullErr := r.pull(ctx, nil)
+		record(pullErr)
+		if errors.Is(pullErr, errPullIndex) {
+			return checked, pullErr
+		}
 	}
+	// touched means the authority answered a write in a way the final pull must
+	// settle: a commit, whatever its result, or a lost or busy reservation.
+	touched := false
 	record(r.prepareRemoteOnly(ctx))
 	record(r.hydrateRequested(ctx))
 	local, e := r.ScanLocal()
 	if e != nil {
-		return e
+		return checked, e
 	}
 	r.includeRemoteOnly(local)
 	r.prepareCollapsedMoves(local)
@@ -992,6 +1023,7 @@ func (r *Replica) sync(ctx context.Context) error {
 				break
 			}
 		}
+		touched = true
 		d, e := r.client.Commit(ctx, r.folder, batch)
 		if errors.Is(e, ErrConflict) {
 			// Atomic rollback leaves non-conflicting tickets usable. Archive only stale
@@ -1143,7 +1175,7 @@ func (r *Replica) sync(ctx context.Context) error {
 		// Renewal protects the stream currently flowing, not idle sibling tickets.
 		if len(batch) > 0 && (v.Size > ChunkSize || time.Now().Add(time.Second).After(tickets[0].Expires)) {
 			if e = flush(); e != nil {
-				return e
+				return checked, e
 			}
 		}
 		r.mu.Lock()
@@ -1152,7 +1184,7 @@ func (r *Replica) sync(ctx context.Context) error {
 		if blocked && rej.Hash == v.Hash && time.Now().Before(rej.RetryAt) {
 			continue
 		}
-		if !writable {
+		if !r.writable {
 			r.reject(p, v.Hash, ErrDenied)
 			continue
 		}
@@ -1185,15 +1217,17 @@ func (r *Replica) sync(ctx context.Context) error {
 				continue
 			}
 			if errors.Is(e, ErrBusy) {
+				touched = true
 				continue
 			}
 			if errors.Is(e, ErrConflict) {
+				touched = true
 				if ae := r.awaitWinner(p); ae != nil {
-					return ae
+					return checked, ae
 				}
 				if !v.Directory {
 					if _, e = r.preserve(v.Local); e != nil {
-						return e
+						return checked, e
 					}
 				}
 				continue
@@ -1265,7 +1299,7 @@ func (r *Replica) sync(ctx context.Context) error {
 		m := FileMetadata{Path: p, BlobID: t.BlobID, Size: v.Size, Mode: v.Mode, Directory: v.Directory, Hash: v.Hash}
 		sealed, e := SealMetadata(r.key, r.folder, pid, m)
 		if e != nil {
-			return e
+			return checked, e
 		}
 		batch = append(batch, Mutation{PathID: pid, BaseVersion: base, TicketID: t.ID, Metadata: sealed})
 		batch = append(batch, renameDelete...)
@@ -1276,18 +1310,18 @@ func (r *Replica) sync(ctx context.Context) error {
 		r.mu.Unlock()
 		if len(batch) >= 16 || v.Size > ChunkSize {
 			if e = flush(); e != nil {
-				return e
+				return checked, e
 			}
 		}
 	}
 	if e = flush(); e != nil {
-		return e
+		return checked, e
 	}
 	// Missing tracked files become CAS tombstones. A failed delete restores the winner on pull.
 	deleted := []string{}
 	for p, v := range r.index {
 		if _, ok := local[p]; !ok && !v.Deleted && !v.Awaiting && !heldDeletes[p] && !r.localBlocked(p) && deleteErr == nil {
-			if !writable || r.ignore(v.Local, v.Directory, r.patterns()) || r.rejectedSameHash(v.hashString()) {
+			if !r.writable || r.ignore(v.Local, v.Directory, r.patterns()) || r.rejectedSameHash(v.hashString()) {
 				continue
 			}
 			deleted = append(deleted, p)
@@ -1315,8 +1349,9 @@ func (r *Replica) sync(ctx context.Context) error {
 			continue
 		}
 		if e = r.validRoot(); e != nil {
-			return e
+			return checked, e
 		}
+		touched = true
 		d, err := r.client.Commit(ctx, r.folder, mutations)
 		if errors.Is(err, ErrConflict) {
 			var conflict *ConflictError
@@ -1349,17 +1384,19 @@ func (r *Replica) sync(ctx context.Context) error {
 			i.Hash = [32]byte{}
 			i.Version = row.Version
 			if e = r.save(i); e != nil {
-				return e
+				return checked, e
 			}
 		}
 	}
-	record(r.pull(ctx, local))
+	if !background || touched || firstError != nil || !r.current() {
+		record(r.pull(ctx, local))
+	}
 	if deleteErr == nil && r.allowMassDelete {
 		files, bytes := r.presentContent(local)
 		r.baselineFiles = int64(files)
 		r.baselineBytes = bytes
 		if e := r.storeBaseline(); e != nil {
-			return e
+			return checked, e
 		}
 	}
 	if firstError == nil {
@@ -1368,7 +1405,7 @@ func (r *Replica) sync(ctx context.Context) error {
 		}
 		if r.adoption {
 			if _, e := r.db.Exec("DELETE FROM config WHERE key='adoption'"); e != nil {
-				return e
+				return checked, e
 			}
 		}
 		r.adoption = false
@@ -1376,7 +1413,7 @@ func (r *Replica) sync(ctx context.Context) error {
 	if e = r.refreshGuides(); e != nil {
 		record(e)
 	}
-	return firstError
+	return checked, firstError
 }
 
 // pull reconciles exactly the delta supplied by the authority, including Full
@@ -1421,7 +1458,7 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 		}
 	}
 	for pid, row := range r.retryRows {
-		if time.Now().Before(r.retryAt[pid]) || len(row.Metadata) == 0 {
+		if r.now().Before(r.retryAt[pid]) || len(row.Metadata) == 0 {
 			continue
 		}
 		delta.Rows = append(delta.Rows, row)
@@ -1579,7 +1616,7 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 			delete(r.retryAt, row.PathID)
 			continue
 		}
-		if prior, ok := r.retryRows[row.PathID]; ok && prior.Version == row.Version && time.Now().Before(r.retryAt[row.PathID]) {
+		if prior, ok := r.retryRows[row.PathID]; ok && prior.Version == row.Version && r.now().Before(r.retryAt[row.PathID]) {
 			continue
 		}
 		delete(r.retryRows, row.PathID)
@@ -1605,7 +1642,7 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 			} else {
 				r.retryRows[row.PathID] = row
 				if isTransferError(e) || errors.Is(e, errAfterDownload) {
-					r.retryAt[row.PathID] = time.Now().Add(r.opts.RetryInterval)
+					r.retryAt[row.PathID] = r.now().Add(r.opts.RetryInterval)
 				}
 			}
 			r.addError(fmt.Errorf("remote %s: %w", row.PathID, e))

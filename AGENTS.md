@@ -87,6 +87,10 @@ Support pure-Go Linux and macOS builds. Security takes priority over convenience
   NFC and case folding, and revisit skipped rows after a rule change.
 - macOS uses FSEvents through purego. Linux uses inotify. Periodic rescans
   remain the safety net. A kqueue watch per file is not sufficient.
+- A background pass may skip the authority only while a recent poll confirmed
+  the replica's version and no local state waits on a pull. When in doubt, ask.
+  Ask anyway at start, every five minutes, and after a failed poll, a failed
+  pass, or `Retry`.
 
 Protocol and accounting records stay in `internal/engine`. The public package
 manages folders and attaches replicas. `Folder`, `Usage`, and `Status` are the

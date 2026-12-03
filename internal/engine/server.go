@@ -19,6 +19,7 @@ type Server struct {
 	ReservationTTL time.Duration
 	Now            func() time.Time
 	wakes          *notifications
+	waitDeadline   time.Duration // how long the HTTP transport holds an unchanged poll
 	TombstoneTTL   time.Duration
 	// writerID marks leases this authority publishes. Another authority,
 	// including one in the same process, leaves that lease alone until it
@@ -31,7 +32,7 @@ type Server struct {
 }
 
 func NewServer(meta MetaStore, blobs BlobStore) *Server {
-	s := &Server{Meta: meta, Blobs: blobs, ReservationTTL: 5 * time.Minute, Now: time.Now, wakes: newNotifications(), TombstoneTTL: 30 * 24 * time.Hour, writerID: randomID()}
+	s := &Server{Meta: meta, Blobs: blobs, ReservationTTL: 5 * time.Minute, Now: time.Now, wakes: newNotifications(), waitDeadline: 25 * time.Second, TombstoneTTL: 30 * 24 * time.Hour, writerID: randomID()}
 	if source, ok := meta.(NotificationSource); ok {
 		s.wakes = source.Notifications()
 	}
@@ -860,6 +861,15 @@ type checkedReadCloser struct {
 }
 
 func (r *checkedReadCloser) Close() error { return r.closer.Close() }
+
+// folderVersion authorizes p to read the folder and returns its version.
+func (s *Server) folderVersion(ctx context.Context, p Principal, id string) (uint64, error) {
+	if reader, ok := s.Meta.(versionReader); ok {
+		return reader.folderVersion(ctx, p, id)
+	}
+	f, e := s.GetFolder(ctx, p, id)
+	return f.Version, e
+}
 func (s *Server) Wait(ctx context.Context, p Principal, id string, after uint64) (uint64, error) {
 	if !p.valid() {
 		return 0, ErrDenied
@@ -871,15 +881,7 @@ func (s *Server) Wait(ctx context.Context, p Principal, id string, after uint64)
 	defer release()
 	for {
 		ch := s.wakes.channel(id)
-		var version uint64
-		var e error
-		if reader, ok := s.Meta.(versionReader); ok {
-			version, e = reader.folderVersion(ctx, p, id)
-		} else {
-			var f Folder
-			f, e = s.GetFolder(ctx, p, id)
-			version = f.Version
-		}
+		version, e := s.folderVersion(ctx, p, id)
 		if e != nil {
 			return 0, e
 		}

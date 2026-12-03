@@ -214,13 +214,15 @@ func (s *Server) Handler(auth Authenticator) http.Handler {
 			case "snapshot":
 				out.Version, out.URL, e = c.Snapshot(r.Context(), req.Folder)
 			case "wait":
-				ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+				ctx, cancel := context.WithTimeout(r.Context(), s.waitDeadline)
 				out.Version, e = c.Wait(ctx, req.Folder, req.After)
 				cancel()
 				if errors.Is(e, context.DeadlineExceeded) && r.Context().Err() == nil {
-					var f Folder
-					f, e = c.GetFolder(r.Context(), req.Folder)
-					out.Version = f.Version
+					// Access is checked again here: revocation and deletion end a
+					// wait even when it timed out first.
+					ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+					out.Version, e = s.folderVersion(ctx, p, req.Folder)
+					cancel()
 				}
 			default:
 				e = ErrInvalid
