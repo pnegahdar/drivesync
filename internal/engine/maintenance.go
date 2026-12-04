@@ -166,10 +166,6 @@ func (s *Server) RunGC(ctx context.Context, interval time.Duration) error {
 
 const maintenanceBatch = 128
 
-// Garbage is read, confirmed, and deleted a page at a time. Each page's
-// transactions are its own, so the writer is released between pages.
-const garbageBatch = 64
-
 func maintenanceScope(ctx context.Context, folder string, paths, tickets, garbage []string) context.Context {
 	return context.WithValue(ctx, scopeKey{}, Scope{Folder: folder, Paths: paths, Tickets: tickets, Garbage: garbage})
 }

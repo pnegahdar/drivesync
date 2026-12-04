@@ -59,6 +59,7 @@ type gcPages struct {
 	most        int
 	afterPage   func(keys []string)
 	garbageFail func() error
+	confirmFail func(keys []string) error
 }
 
 func (m *gcPages) saw(n int) {
@@ -79,6 +80,16 @@ func (m *gcPages) garbagePage(ctx context.Context, after, until string, limit in
 		h(keys)
 	}
 	return keys, e
+}
+func (m *gcPages) unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]Garbage, error) {
+	if m.confirmFail != nil {
+		if e := m.confirmFail(keys); e != nil {
+			return nil, e
+		}
+	}
+	v, e := m.testStore.unreferencedGarbage(ctx, folder, keys)
+	m.saw(len(v))
+	return v, e
 }
 func (m *gcPages) ticketPage(ctx context.Context, after, until string, limit int) ([]surveyedTicket, error) {
 	v, e := m.testStore.ticketPage(ctx, after, until, limit)
@@ -562,6 +573,87 @@ func TestHeldBlobsAreNeverDeleted(t *testing.T) {
 		}
 		x.wantCharged(2)
 	})
+}
+
+// The confirmation reads what is committed and waits for no writer, so a drain
+// takes the folder's lock only to record what it deleted.
+func TestConfirmationReadsCommittedRowsWithoutALock(t *testing.T) {
+	const n = 10
+	a, b := openMetaPair(t)
+	x := gcFixtureFor(t, a, n)
+	other, _ := folderFor(t, x.c, Limits{})
+	var keys []string
+	for i := range n {
+		keys = append(keys, gcKey(x.f, i))
+	}
+	want := func(when string, held ...int) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(syncCtx, 3*time.Second)
+		defer cancel()
+		for _, store := range []testStore{a, b} {
+			got, e := store.unreferencedGarbage(ctx, x.f.ID, keys)
+			if e != nil || len(got) != n-len(held) {
+				t.Fatalf("%s: %d collectable, %v", when, len(got), e)
+			}
+			for _, i := range held {
+				if _, ok := got[keys[i]]; ok {
+					t.Fatalf("%s: %d is collectable", when, i)
+				}
+			}
+		}
+	}
+	row := func(folder string, i int, blob string, deleted bool) Row {
+		return Row{FolderID: folder, PathID: fmt.Sprintf("%064x", i), BlobID: blob, Deleted: deleted}
+	}
+	if e := b.Transaction(syncCtx, func(v *Metadata) error {
+		v.Tickets[keys[1][33:]] = Ticket{ID: keys[1][33:], FolderID: x.f.ID, BlobID: keys[1][33:], PathID: fmt.Sprintf("%064x", 1), Principal: owner}
+		for _, r := range []Row{
+			row(x.f.ID, 2, keys[2][33:], false),
+			row(x.f.ID, 3, keys[3][33:], true),    // a tombstone holds nothing
+			row(other.ID, 4, keys[4][33:], false), // nor does another folder
+		} {
+			v.Files[r.FolderID][r.PathID] = r
+		}
+		want("while a writer holds the folder")
+		return nil
+	}); e != nil {
+		t.Fatal(e)
+	}
+	want("once committed", 1, 2)
+	// Only the keys' own range is read, and no more rows than keys.
+	got, e := a.unreferencedGarbage(syncCtx, x.f.ID, keys[4:7])
+	if e != nil || len(got) != 3 {
+		t.Fatal(len(got), e)
+	}
+	if got, e = a.unreferencedGarbage(syncCtx, other.ID, keys); e != nil || len(got) != 0 {
+		t.Fatal(len(got), e)
+	}
+}
+
+// A batch that can't be confirmed deletes nothing. Even one that uses up its
+// pass every time holds up no other: the next pass starts past it.
+func TestBatchThatCannotBeConfirmedIsNotTriedFirstAgain(t *testing.T) {
+	const n = 200
+	_, m := testServer(t)
+	x := gcFixtureFor(t, m, n)
+	first := gcKey(x.f, 0)
+	x.s.Meta = &gcPages{testStore: m, confirmFail: func(keys []string) error {
+		if !slices.Contains(keys, first) {
+			return nil
+		}
+		x.phase.end()
+		return errors.New("the read failed")
+	}}
+	if e := x.s.CollectGarbage(syncCtx); e == nil {
+		t.Fatal("a pass that did nothing reported nothing")
+	}
+	x.blobs.take()
+	_ = x.s.CollectGarbage(syncCtx)
+	did := x.blobs.take()
+	if batch := m.garbageBatch(); len(did) != n-batch || did[0] != gcKey(x.f, batch) || !x.stored(first) {
+		t.Fatalf("%d deletes, from %v", len(did), did[:min(1, len(did))])
+	}
+	x.wantCharged(m.garbageBatch())
 }
 
 func TestTwoAuthoritiesCollect(t *testing.T) {

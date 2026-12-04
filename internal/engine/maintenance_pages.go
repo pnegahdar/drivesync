@@ -14,6 +14,7 @@ type pageDialect struct {
 	ph                       func(int) string
 	table                    func(string) string
 	deleted, blob, deletedAt string
+	blobOf, deletedOf        func(column string) string
 	query                    func(context.Context, string, ...any) (*sql.Rows, func(), error)
 }
 
@@ -81,6 +82,28 @@ func (d pageDialect) ids(ctx context.Context, table, filter, after, until string
 	return out, e
 }
 
+// unreferencedGarbage checks tickets and file rows in the statement that reads
+// the garbage, so all three come from one snapshot. OFFSET 0 keeps Postgres
+// probing files_blob for each key; as a join it may read the whole folder.
+func (d pageDialect) unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]Garbage, error) {
+	out := make(map[string]Garbage, len(keys))
+	e := pageRows(ctx, d, `SELECT g.id, g.data FROM `+d.table("garbage")+` g WHERE g.id>=`+d.ph(1)+` AND g.id<=`+d.ph(2)+` AND g.folder=`+d.ph(3)+
+		` AND substr(g.id,34) NOT IN (SELECT `+d.blobOf("t.data")+` FROM `+d.table("tickets")+` t WHERE t.folder=`+d.ph(4)+`)`+
+		` AND NOT EXISTS (SELECT 1 FROM `+d.table("files")+` f WHERE f.folder=`+d.ph(5)+` AND `+d.blobOf("f.data")+`=substr(g.id,34) AND NOT `+d.deletedOf("f.data")+` LIMIT 1 OFFSET 0)`+
+		` ORDER BY g.id LIMIT `+d.ph(6), []any{keys[0], keys[len(keys)-1], folder, folder, folder, len(keys)}, func(rows *sql.Rows) error {
+		var id string
+		var data []byte
+		var g Garbage
+		e := rows.Scan(&id, &data)
+		if e == nil {
+			e = json.Unmarshal(data, &g)
+		}
+		out[id] = g
+		return e
+	})
+	return out, e
+}
+
 func (d pageDialect) tombstones(ctx context.Context, after, until tombstoneKey, cutoff int64, limit int) ([]tombstone, error) {
 	key := `(` + d.deletedAt + `,folder,path)`
 	q := `SELECT ` + d.deletedAt + `,folder,path,` + d.blob + ` FROM ` + d.table("files") + ` WHERE ` + d.deleted
@@ -130,6 +153,8 @@ func (s *SQLiteMetaStore) pages() pageDialect {
 		deleted:   `json_extract(data,'$.Deleted')=1`,
 		blob:      `json_extract(data,'$.BlobID')`,
 		deletedAt: `json_extract(data,'$.DeletedAt')`,
+		blobOf:    func(column string) string { return `json_extract(` + column + `,'$.BlobID')` },
+		deletedOf: func(column string) string { return `COALESCE(json_extract(` + column + `,'$.Deleted'),0)` },
 		// Selection stays on WAL readers; no unrelated rows enter a write transaction.
 		query: func(ctx context.Context, q string, args ...any) (*sql.Rows, func(), error) {
 			rows, e := s.reads.QueryContext(ctx, q, args...)
@@ -144,6 +169,8 @@ func (s *PostgresMetaStore) pages() pageDialect {
 		deleted:   s.fn("ds_file_deleted") + `(data)`,
 		blob:      `COALESCE(` + s.fn("ds_file_blob") + `(data), '')`,
 		deletedAt: s.fn("ds_file_deleted_at") + `(data)`,
+		blobOf:    func(column string) string { return s.fn("ds_file_blob") + `(` + column + `)` },
+		deletedOf: func(column string) string { return s.fn("ds_file_deleted") + `(` + column + `)` },
 		query: func(ctx context.Context, q string, args ...any) (*sql.Rows, func(), error) {
 			tx, e := s.readTx(ctx)
 			if e != nil {
@@ -176,6 +203,18 @@ func (s *SQLiteMetaStore) garbagePage(ctx context.Context, after, until string, 
 }
 func (s *PostgresMetaStore) garbagePage(ctx context.Context, after, until string, limit int) ([]string, error) {
 	return s.pages().ids(ctx, "garbage", "", after, until, limit)
+}
+
+// A batch of 256 held SQLite's one writer past its ceiling on a slow runner.
+// At 64, a drain spends its time starting transactions.
+func (s *SQLiteMetaStore) garbageBatch() int   { return 128 }
+func (s *PostgresMetaStore) garbageBatch() int { return 64 }
+
+func (s *SQLiteMetaStore) unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]Garbage, error) {
+	return s.pages().unreferencedGarbage(ctx, folder, keys)
+}
+func (s *PostgresMetaStore) unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]Garbage, error) {
+	return s.pages().unreferencedGarbage(ctx, folder, keys)
 }
 func (s *SQLiteMetaStore) tombstonePage(ctx context.Context, after, until tombstoneKey, cutoff int64, limit int) ([]tombstone, error) {
 	return s.pages().tombstones(ctx, after, until, cutoff, limit)

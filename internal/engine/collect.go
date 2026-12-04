@@ -18,6 +18,13 @@ type maintenancePages interface {
 	ticketPage(ctx context.Context, after, until string, limit int) ([]surveyedTicket, error)
 	deletedFolders(ctx context.Context, after, until string, limit int) ([]string, error)
 	garbagePage(ctx context.Context, after, until string, limit int) ([]string, error)
+	// garbageBatch is how many garbage rows are read, confirmed, and deleted at
+	// a time. Each batch is its own transaction, so the writer is released
+	// between batches.
+	garbageBatch() int
+	// unreferencedGarbage reads, from one committed snapshot, the rows of one
+	// folder's consecutive keys whose blob no ticket or live file row names.
+	unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]Garbage, error)
 	// tombstonePage reads tombstones whose blob is stored, or with a cutoff,
 	// those whose blob is gone and that are older than it.
 	tombstonePage(ctx context.Context, after, until tombstoneKey, cutoff int64, limit int) ([]tombstone, error)
@@ -331,7 +338,7 @@ func (s *Server) sweepDeletedFolders(phase context.Context, c *cursor[string], e
 func (s *Server) collectGarbage(phase, ctx context.Context, d *deletePass) error {
 	return sweep(phase, &s.cursors.garbage,
 		func(after, until string) ([]string, error) {
-			return s.Meta.garbagePage(phase, after, until, garbageBatch)
+			return s.Meta.garbagePage(phase, after, until, s.Meta.garbageBatch())
 		},
 		func(id string) string { return id },
 		func(page []string) error {
@@ -365,23 +372,14 @@ func (s *Server) collectGarbage(phase, ctx context.Context, d *deletePass) error
 }
 
 // collectGarbageBatch deletes one folder's keys from one page. It is confirmed
-// against committed rows before any blob delete: the lease, tickets and live
-// rows are checked there, and the lease again immediately before each delete.
+// against committed rows before any blob delete: tickets and live rows are
+// checked there, and the lease immediately before each delete. Nothing
+// names a blob again once it is garbage, and a lock taken to read would end
+// before the first delete, so the read takes none.
 func (s *Server) collectGarbageBatch(phase, ctx context.Context, folder string, keys []string, d *deletePass) error {
-	confirmed := map[string]Garbage{}
-	e := s.Meta.Transaction(garbageScope(phase, folder, keys), func(m *Metadata) error {
-		next := map[string]Garbage{}
-		for _, key := range keys {
-			g, ok := m.Garbage[key]
-			if ok && s.garbageCollectable(m, key, g) {
-				next[key] = g
-			}
-		}
-		confirmed = next
-		return nil
-	})
+	confirmed, e := s.Meta.unreferencedGarbage(phase, folder, keys)
 	if e != nil {
-		// A folder that stays locked must not hold up the rest of the backlog.
+		// A batch that keeps failing must not hold up the rest of the backlog.
 		s.cursors.garbage.set(keys[len(keys)-1])
 		if phase.Err() != nil {
 			return e
