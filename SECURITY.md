@@ -85,16 +85,19 @@ not consult pricing.
 
 Byte budgets charge sealed bytes, metadata, and 256 bytes per retained row.
 `MaxFileBytes` is the sealed size, so allow for encryption overhead. `MaxFiles`
-counts live entries, including directory markers. `MaxRows` bounds retained
-rows and garbage. A zero `MaxRows` selects 16 times `MaxFiles`, capped at one
-million. Other zero limits mean unlimited, except that sharing requires
-positive caps. Reservations are atomic. Commit checks the stored size, so an
-uploaded size claim is not trusted. Deletes add no new charge. Tombstones keep
-their blob cleanup until physical deletion succeeds.
+counts live entries, including directory markers. `MaxRows` bounds retained rows
+and garbage. A zero `MaxRows` selects 16 times `MaxFiles`, capped at one
+million. Other zero limits mean unlimited, except that sharing requires positive
+caps. Reservations are atomic. Commit checks the stored size, so an uploaded
+size claim is not trusted. It reads sizes only for a caller and tickets it would
+accept, before its transaction, and decides everything inside it. Deletes add no
+new charge. Tombstones keep their blob cleanup until physical deletion succeeds.
 
 Upload tickets bind the principal, folder, path, and base version. One
 principal and session may replace its own stale ticket. Another session gets
-`ErrBusy`.
+`ErrBusy`. A commit answers `ErrBusy` when it rolled back because a stored size
+could not be read; its tickets stay valid. Repeating a finished upload succeeds
+for the ticket's principal, and the first copy stands.
 
 ## Local disk
 

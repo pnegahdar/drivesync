@@ -53,18 +53,20 @@ var ImportBusyWait = 5 * time.Minute
 
 // importSleep and importNow are the clock seams tests replace.
 var (
-	importSleep = func(ctx context.Context, d time.Duration) error {
-		t := time.NewTimer(d)
-		defer t.Stop()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-t.C:
-			return nil
-		}
-	}
-	importNow = time.Now
+	importSleep = sleepFor
+	importNow   = time.Now
 )
+
+func sleepFor(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
 
 // errImportSource marks a failure of the caller's stream, never the authority's.
 var errImportSource = errors.New("import source changed")
@@ -524,7 +526,7 @@ func (im *importer) commit(ctx context.Context, batch []*importPending) error {
 		for i, p := range batch {
 			muts[i] = p.mutation
 		}
-		_, err := im.c.Commit(ctx, im.id, muts)
+		_, err := commitPatiently(ctx, im.c, im.id, muts)
 		if err == nil {
 			for _, p := range batch {
 				im.landed(p)

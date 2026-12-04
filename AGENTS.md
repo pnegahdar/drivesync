@@ -48,9 +48,10 @@ Support pure-Go Linux and macOS builds. Security takes priority over convenience
   batches are atomic. Keep tombstone versions so a path can be deleted and
   created again.
 - Reserve quota atomically, including concurrent folder and owner usage. Inspect
-  stored bytes at commit. Reservations expire. Recheck changed limits at commit.
-  Allow deletes above a lowered quota. Keep rejected files locally, with a
-  reason and backoff in replica status.
+  stored bytes at commit. Never call a blob store inside a metadata transaction:
+  read first, then recheck the ticket inside. Reservations expire. Recheck
+  changed limits at commit. Allow deletes above a lowered quota. Keep rejected
+  files locally, with a reason and backoff in replica status.
 - A folder with any grantee besides its primary owner, including a same-tenant
   grantee, needs byte and row caps. Charge exactly those capacities to the
   primary owner. Folder garbage and tickets never consume private headroom.

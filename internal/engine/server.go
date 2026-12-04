@@ -475,7 +475,7 @@ func (s *Server) Upload(ctx context.Context, p Principal, id string, provided Ti
 		return e
 	}
 	if t.Uploaded {
-		return ErrInvalid
+		return s.uploadAgain(ctx, p, id, t, r)
 	}
 	publication := id + "/" + t.BlobID
 	s.wakes.mu.Lock()
@@ -583,6 +583,10 @@ func (s *Server) Commit(ctx context.Context, p Principal, id string, mut []Mutat
 	for _, v := range mut {
 		paths = append(paths, v.PathID)
 	}
+	sizes, e := s.commitSizes(ctx, p, id, mut)
+	if e != nil {
+		return Delta{}, e
+	}
 	ctx = context.WithValue(ctx, pathsKey{}, paths)
 	ids := []string{}
 	for _, v := range mut {
@@ -596,7 +600,7 @@ func (s *Server) Commit(ctx context.Context, p Principal, id string, mut []Mutat
 	// callback replaces it. Appending to the outer value would return rows
 	// from an attempt that did not commit.
 	var out Delta
-	e := s.transaction(ctx, p, id, true, func(m *Metadata) error {
+	e = s.transaction(ctx, p, id, true, func(m *Metadata) error {
 		f, e := access(m, p, id, true, false)
 		if e != nil {
 			return e
@@ -607,19 +611,11 @@ func (s *Server) Commit(ctx context.Context, p Principal, id string, mut []Mutat
 			}
 		}
 		s.expire(m)
-		if len(mut) == 0 || len(mut) > 256 {
+		if !validBatch(mut) {
 			return ErrInvalid
 		}
-		seen := map[string]Mutation{}
 		var conflicts []string
 		for _, v := range mut {
-			if !validPathID(v.PathID) || len(v.Metadata) > 16384 {
-				return ErrInvalid
-			}
-			if _, ok := seen[v.PathID]; ok {
-				return ErrInvalid
-			}
-			seen[v.PathID] = v
 			if !baseMatches(f.Folder, m.Files[id][v.PathID], v.BaseVersion) {
 				conflicts = append(conflicts, v.PathID)
 			}
@@ -643,6 +639,7 @@ func (s *Server) Commit(ctx context.Context, p Principal, id string, mut []Mutat
 		var retired []Row
 		writes := false
 		growth := false
+		var unread error
 		if f.Folder.Version == math.MaxUint64 {
 			return ErrInvalid
 		}
@@ -656,7 +653,7 @@ func (s *Server) Commit(ctx context.Context, p Principal, id string, mut []Mutat
 				row.BlobID = old.BlobID
 				row.SealedSize = old.SealedSize
 				row.Metadata = old.Metadata
-				if v.TicketID != "" || len(v.Metadata) != 0 {
+				if !validDelete(v) {
 					return ErrInvalid
 				}
 				if old.Version == 0 {
@@ -664,20 +661,16 @@ func (s *Server) Commit(ctx context.Context, p Principal, id string, mut []Mutat
 				}
 			} else {
 				writes = true
-				t, ok := m.Tickets[v.TicketID]
-				if !ok || t.FolderID != id || t.PathID != v.PathID || t.Principal != p || t.BaseVersion != v.BaseVersion || t.AuthEpoch != f.AuthEpoch || !t.Uploaded {
-					return ErrDenied
+				t, e := s.commitTicket(m, f, p, v)
+				if e != nil {
+					return e
 				}
-				if !t.Expires.After(s.now()) {
-					return ErrExpired
-				}
-				if len(v.Metadata) < 28 {
-					return ErrInvalid
-				}
-
-				n, se := bounded(m.ctx, func(c context.Context) (int64, error) { return s.Blobs.Size(c, id, t.BlobID) })
-				if se != nil || n != t.SealedSize {
-					return ErrInvalid
+				n, e := sizes.of(t)
+				if errors.Is(e, ErrBusy) {
+					// A refusal of any other mutation is the answer instead.
+					n, unread = t.SealedSize, e
+				} else if e != nil {
+					return e
 				}
 				if e = limit("file bytes", f.Folder.Limits.MaxFileBytes, n); e != nil {
 					return e
@@ -721,6 +714,9 @@ func (s *Server) Commit(ctx context.Context, p Principal, id string, mut []Mutat
 					return e
 				}
 			}
+		}
+		if unread != nil {
+			return unread
 		}
 		m.Folders[id] = f
 		delta.Version = f.Folder.Version

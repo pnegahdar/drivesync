@@ -49,7 +49,9 @@ func (m *MetaStore) Close() error { return m.store.Close() }
 
 // BlobStore holds immutable sealed blobs. Keys are authority-generated IDs.
 // Put streams bytes, Size reports actual stored bytes, and Delete is idempotent
-// (os.ErrNotExist is also accepted). Implementations must honor cancellation.
+// (os.ErrNotExist is also accepted). Size answers os.ErrNotExist only for a
+// missing blob: any other error makes its commit retryable. Implementations must
+// honor cancellation.
 // Put must publish only after clean EOF; a reader error must discard staging.
 // Besides hexadecimal blob IDs, stores must accept the reserved key "snapshot"
 // for a folder's replaceable packed file list. The authority deletes it before

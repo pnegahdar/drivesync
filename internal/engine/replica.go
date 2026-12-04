@@ -1024,7 +1024,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 			}
 		}
 		touched = true
-		d, e := r.client.Commit(ctx, r.folder, batch)
+		d, e := commitPatiently(ctx, r.client, r.folder, batch)
 		if errors.Is(e, ErrConflict) {
 			// Atomic rollback leaves non-conflicting tickets usable. Archive only stale
 			// paths and retry the rest, retaining any rename pair as one transaction.
@@ -1073,7 +1073,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 				return nil
 			}
 			if len(remaining) > 0 {
-				d, e = r.client.Commit(ctx, r.folder, remaining)
+				d, e = commitPatiently(ctx, r.client, r.folder, remaining)
 			} else {
 				e = nil
 				d = Delta{}
