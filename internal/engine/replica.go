@@ -141,6 +141,7 @@ type Replica struct {
 	scanBounds        *dirBounds
 	scanHashes        map[string]scanHash
 	rejected          map[string]Rejection
+	pendingUploads    map[string]pendingUpload // claimed direct uploads to retry, by path
 	ctx               context.Context
 	cancel            context.CancelFunc
 	done              chan struct{}
@@ -1208,7 +1209,11 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 		}
 		preview, _ := SealMetadata(r.key, r.folder, pid, FileMetadata{Path: p, BlobID: strings.Repeat("0", 32), Size: v.Size, Mode: v.Mode, Directory: v.Directory, Hash: v.Hash})
 		request := UploadRequest{SessionID: r.session, PathID: pid, BaseVersion: base, SealedSize: SealedSize(v.Size), MetadataBytes: int64(len(preview))}
-		t, e := r.client.Reserve(ctx, r.folder, request)
+		t, reused := r.takePending(ctx, p, request, v.Hash)
+		e = nil
+		if !reused {
+			t, e = r.client.Reserve(ctx, r.folder, request)
+		}
 
 		if e != nil {
 			var l *LimitError
@@ -1288,7 +1293,9 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 			e = ErrBusy
 		}
 		if e != nil {
-			_ = r.client.CancelUpload(ctx, r.folder, t.ID)
+			if !r.keepPending(p, request, v.Hash, t, e) {
+				_ = r.client.CancelUpload(ctx, r.folder, t.ID)
+			}
 			var pe *os.PathError
 			if isTransferError(e) || errors.As(e, &pe) {
 				r.reject(p, v.Hash, e)
@@ -2604,4 +2611,61 @@ func (r *Replica) moveRemote(row Row, m FileMetadata, old IndexEntry) error {
 	pid, _ := PathID(r.key, r.folder, old.Path)
 	r.tombstones[pid] = row.Version
 	return r.save(IndexEntry{Path: m.Path, Local: local, Hash: indexHash(m.Hash), Version: row.Version, Size: m.Size, Mode: r.localMode(local, false)})
+}
+
+// pendingUpload is a ticket whose direct upload failed after the authority
+// claimed it. Sending the same content again reuses it, so retries share one
+// reservation instead of each holding a new one until its lease ends.
+type pendingUpload struct {
+	ticket  Ticket
+	request UploadRequest
+	hash    string
+	until   time.Time
+}
+
+// maxPendingUploads bounds the tickets a replica keeps between passes.
+const maxPendingUploads = 64
+
+// takePending returns the claimed ticket kept for p when the same content is
+// being sent under the same request. A ticket that no longer matches is
+// cancelled.
+func (r *Replica) takePending(ctx context.Context, p string, request UploadRequest, hash string) (Ticket, bool) {
+	r.mu.Lock()
+	pending, ok := r.pendingUploads[p]
+	delete(r.pendingUploads, p)
+	r.mu.Unlock()
+	if !ok {
+		return Ticket{}, false
+	}
+	if pending.request == request && pending.hash == hash && time.Now().Before(pending.until) {
+		return pending.ticket, true
+	}
+	_ = r.client.CancelUpload(ctx, r.folder, pending.ticket.ID)
+	return Ticket{}, false
+}
+
+// keepPending keeps the ticket of a direct upload that failed with its claim
+// standing, until the time the error says the claim is known to last. The
+// authority's lease runs longer, so a kept ticket does not lapse in use.
+func (r *Replica) keepPending(p string, request UploadRequest, hash string, t Ticket, failure error) bool {
+	var pending *pendingError
+	if !errors.As(failure, &pending) {
+		return false
+	}
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pendingUploads == nil {
+		r.pendingUploads = map[string]pendingUpload{}
+	}
+	for path, kept := range r.pendingUploads {
+		if !now.Before(kept.until) {
+			delete(r.pendingUploads, path)
+		}
+	}
+	if len(r.pendingUploads) >= maxPendingUploads || !now.Before(pending.until) {
+		return false
+	}
+	r.pendingUploads[p] = pendingUpload{ticket: t, request: request, hash: hash, until: pending.until}
+	return true
 }

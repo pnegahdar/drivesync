@@ -42,9 +42,12 @@ type wireResponse struct {
 	Ticket    Ticket
 	Delta     Delta
 	Version   uint64
-	URLs      []string   `json:",omitempty"`
-	URL       string     `json:",omitempty"`
-	Error     *wireError `json:",omitempty"`
+	URLs      []string `json:",omitempty"`
+	URL       string   `json:",omitempty"`
+	// Headers and Window (milliseconds) come with an upload_url answer.
+	Headers http.Header `json:",omitempty"`
+	Window  int64       `json:",omitempty"`
+	Error   *wireError  `json:",omitempty"`
 }
 
 func encodeError(e error) *wireError {
@@ -79,6 +82,8 @@ func encodeError(e error) *wireError {
 		code = "invalid"
 	case errors.Is(e, ErrIntegrity):
 		code = "integrity"
+	case errors.Is(e, errStoredSize):
+		code = "stored_size"
 	case errors.Is(e, ErrKey):
 		code = "key"
 	case errors.Is(e, context.Canceled):
@@ -114,6 +119,8 @@ func decodeError(e *wireError) error {
 		return ErrInvalid
 	case "integrity":
 		return ErrIntegrity
+	case "stored_size":
+		return errStoredSize
 	case "key":
 		return ErrKey
 	case "limit":
@@ -205,6 +212,12 @@ func (s *Server) Handler(auth Authenticator) http.Handler {
 				out.Ticket, e = c.Reserve(r.Context(), req.Folder, req.Upload)
 			case "cancel":
 				e = c.CancelUpload(r.Context(), req.Folder, req.Ticket)
+			case "upload_url":
+				var d DirectUpload
+				d, e = c.UploadURL(r.Context(), req.Folder, Ticket{ID: req.Ticket})
+				out.URL, out.Headers, out.Window = d.URL, d.Headers, d.Window.Milliseconds()
+			case "upload_done":
+				e = c.UploadDone(r.Context(), req.Folder, Ticket{ID: req.Ticket})
 			case "commit":
 				out.Delta, e = c.Commit(r.Context(), req.Folder, req.Mutations)
 			case "changes":
@@ -233,7 +246,8 @@ func (s *Server) Handler(auth Authenticator) http.Handler {
 		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
 		if len(parts) == 3 && validID(parts[1]) && validID(parts[2]) {
 			if parts[0] == "upload" && r.Method == http.MethodPut {
-				e = c.Upload(r.Context(), parts[1], Ticket{ID: parts[2]}, r.Body)
+				// The bytes are here already: store them, never sign them elsewhere.
+				e = s.Upload(r.Context(), p, parts[1], Ticket{ID: parts[2]}, r.Body)
 				reply(wireResponse{}, e)
 				return
 			}
@@ -261,6 +275,7 @@ type HTTPClient struct {
 	HTTP             *http.Client
 	Headers          http.Header
 	MaxResponseBytes int64
+	direct           directGate
 }
 
 func NewHTTPClient(base string, headers http.Header) *HTTPClient {
@@ -431,10 +446,21 @@ func (c *HTTPClient) Wait(x context.Context, id string, v uint64) (uint64, error
 	r, e := c.rpc(x, WireRequest{Op: "wait", Folder: id, After: v})
 	return r.Version, e
 }
+
+// Upload sends the bytes straight to the blob store when the authority issues
+// a URL for them, and otherwise through the authority.
 func (c *HTTPClient) Upload(x context.Context, id string, t Ticket, body io.Reader) error {
 	if !validID(id) || !validID(t.ID) {
 		return ErrDenied
 	}
+	return uploadDirect(x, &c.direct, t, body,
+		func() (DirectUpload, error) { return c.UploadURL(x, id, t) },
+		func() error { return c.UploadDone(x, id, t) },
+		func() error { return c.uploadThrough(x, id, t, body) })
+}
+
+// uploadThrough is the PUT /upload path that sends the bytes to the authority.
+func (c *HTTPClient) uploadThrough(x context.Context, id string, t Ticket, body io.Reader) error {
 	r, e := c.request(x, http.MethodPut, "/upload/"+id+"/"+t.ID, body)
 	if e != nil {
 		return e

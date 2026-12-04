@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -259,6 +260,14 @@ type BlobStore interface {
 // BlobURLStore is the optional BlobStore extension for direct downloads.
 type BlobURLStore interface {
 	DownloadURL(ctx context.Context, folder, id string, ttl time.Duration) (string, error)
+}
+
+// BlobUploadURLStore is the optional BlobStore extension for direct uploads.
+// UploadURL signs one PUT of exactly size bytes to the blob's key; Uploaded
+// reports the bytes stored there, or os.ErrNotExist when nothing is.
+type BlobUploadURLStore interface {
+	UploadURL(ctx context.Context, folder, id string, size int64, ttl time.Duration) (string, http.Header, error)
+	Uploaded(ctx context.Context, folder, id string) (int64, error)
 }
 type MemoryBlobStore struct {
 	mu    sync.RWMutex

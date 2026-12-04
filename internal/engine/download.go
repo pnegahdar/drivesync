@@ -131,7 +131,13 @@ func newBlobHTTP(allowLocal bool) *http.Client {
 // refusing one that isn't HTTPS, carries credentials, or names an address
 // that isn't public. The connection checks the address a name resolves to.
 func blobRequest(ctx context.Context, raw string, allowLocal bool) (*http.Request, bool) {
-	req, e := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	return blobMethodRequest(ctx, http.MethodGet, raw, nil, allowLocal)
+}
+
+// blobMethodRequest is blobRequest for any method, such as the PUT of a
+// direct upload. The request carries no headers.
+func blobMethodRequest(ctx context.Context, method, raw string, body io.Reader, allowLocal bool) (*http.Request, bool) {
+	req, e := http.NewRequestWithContext(ctx, method, raw, body)
 	if e != nil || req.URL.User != nil || req.URL.Hostname() == "" {
 		return nil, false
 	}
@@ -212,6 +218,12 @@ func (r *Replica) prepareURLs(ctx context.Context, rows []Row) {
 
 // Errors returned by net/http may contain the bearer URL. Never retain them.
 func directError(err error) error {
+	return redactedError(err, errors.New("direct download: transfer failed"))
+}
+
+// redactedError keeps only cancellation from err, which net/http may have
+// built around a bearer URL, and otherwise answers reason.
+func redactedError(err, reason error) error {
 	var u *url.Error
 	for errors.As(err, &u) {
 		err = u.Err
@@ -223,7 +235,7 @@ func directError(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return context.DeadlineExceeded
 	}
-	return errors.New("direct download: transfer failed")
+	return reason
 }
 
 type directBody struct{ io.ReadCloser }

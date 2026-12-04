@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"io"
+	"net/http"
 	"time"
 
 	"github.com/pnegahdar/drivesync/internal/engine"
@@ -76,6 +77,40 @@ type BlobURLStore interface {
 	DownloadURL(ctx context.Context, folder, id string, ttl time.Duration) (string, error)
 }
 
+// BlobUploadURLStore is an optional BlobStore extension. When the authority's
+// store implements it, an authorized upload answers with a URL that the
+// replica PUTs the sealed blob to directly, so blob bytes skip the authority.
+//
+// UploadURL signs one PUT of exactly size bytes, valid for ttl, and returns
+// the headers the PUT must carry (nil when none). The replica sends only those
+// headers, never its authority credentials. The URL is a bearer capability: it
+// must name one key, expire, accept no other size (sign the content length),
+// and never appear in errors or logs. An error, or an empty URL, sends that
+// upload through the authority instead, so UploadURL must refuse a size above
+// the store's single-PUT limit (5 GiB on S3 and R2). The authority may ask
+// again for the same blob after a failed PUT.
+//
+// Stores must stage direct uploads: sign the PUT to a staging key that the
+// bucket expires (a lifecycle rule of a day or more), never to the blob's own
+// key, and move the object into place in Uploaded. A URL stays usable until
+// ttl ends, even after its blob was committed, replaced, and collected; a URL
+// for the blob's own key could then leave an object nothing charges or
+// collects. Staged, such a PUT only lands in a key the bucket expires.
+//
+// Uploaded moves the staged object to the blob's key and reports the bytes
+// stored there, or os.ErrNotExist when nothing was uploaded. The authority
+// calls it when the replica reports its PUT finished, before the blob can be
+// committed and outside any metadata transaction, so a store may meter
+// storage there. A retried report calls it again for the same blob: once the
+// object is in place, report its size again, and meter by key. A size other
+// than the reserved one discards the upload, and the authority deletes the
+// blob's key. Any other error leaves the upload pending, and the replica asks
+// again. Uploaded must honor cancellation.
+type BlobUploadURLStore interface {
+	UploadURL(ctx context.Context, folder, id string, size int64, ttl time.Duration) (url string, headers http.Header, err error)
+	Uploaded(ctx context.Context, folder, id string) (int64, error)
+}
+
 // MemoryBlobStore is useful for tests and small in-process deployments.
 type MemoryBlobStore struct{ store *engine.MemoryBlobStore }
 
@@ -118,3 +153,9 @@ func (b *DirectoryBlobStore) Size(ctx context.Context, folder, id string) (int64
 func (b *DirectoryBlobStore) Delete(ctx context.Context, folder, id string) error {
 	return b.store.Delete(ctx, folder, id)
 }
+
+// The authority finds these extensions on the caller's store by method set.
+var (
+	_ engine.BlobURLStore       = BlobURLStore(nil)
+	_ engine.BlobUploadURLStore = BlobUploadURLStore(nil)
+)

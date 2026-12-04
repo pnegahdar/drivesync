@@ -486,6 +486,9 @@ func (s *Server) Upload(ctx context.Context, p Principal, id string, provided Ti
 	s.wakes.active[publication] = true
 	s.wakes.mu.Unlock()
 	defer func() { s.wakes.mu.Lock(); delete(s.wakes.active, publication); s.wakes.mu.Unlock() }()
+	// claimed is the lease of a direct claim this upload took over. Its URL
+	// may still write until then, so the blob keeps that lease.
+	var claimed time.Time
 	e = s.transaction(ctx, p, id, false, func(m *Metadata) error {
 		if _, e := access(m, p, id, true, false); e != nil {
 			return e
@@ -497,12 +500,19 @@ func (s *Server) Upload(ctx context.Context, p Principal, id string, provided Ti
 		if !v.Expires.After(s.now()) {
 			return ErrExpired
 		}
-		if v.Writing || v.Uploaded {
+		// A direct claim this principal gave up on may take this path instead.
+		if v.Uploaded || v.Writing && v.Writer != directWriter {
 			return ErrBusy
+		}
+		claimed = time.Time{}
+		if v.Writing {
+			claimed = v.Lease
 		}
 		v.Writing = true
 		v.Writer = s.writerID
-		v.Lease = s.now().Add(s.reservationTTL())
+		// A taken-over claim keeps its longer lease: renewal acts on Expires,
+		// which that claim set as far out, so a shorter lease would lapse.
+		v.Lease = later(claimed, s.now().Add(s.reservationTTL()))
 		m.Tickets[t.ID] = v
 		return nil
 	})
@@ -534,6 +544,9 @@ func (s *Server) Upload(ctx context.Context, p Principal, id string, provided Ti
 			if !v.Expires.After(s.now().Add(ttl)) {
 				v.Expires = s.now().Add(ttl)
 			}
+			if claimed.After(s.now()) {
+				v.Writer, v.Lease = directWriter, claimed
+			}
 			m.Tickets[t.ID] = v
 			return nil
 		}
@@ -544,6 +557,9 @@ func (s *Server) Upload(ctx context.Context, p Principal, id string, provided Ti
 		key := id + "/" + t.BlobID
 		if g, ok := m.Garbage[key]; ok {
 			g.Writing = false
+			if claimed.After(s.now()) {
+				g.Writer, g.Lease = directWriter, claimed
+			}
 			m.Garbage[key] = g
 		}
 		return nil
@@ -927,9 +943,12 @@ func (s *Server) Subscribe(ctx context.Context, p Principal, id string, after ui
 type InProcessClient struct {
 	Server    *Server
 	Principal Principal
+	direct    directGate
 }
 
-func (s *Server) Client(p Principal) *InProcessClient { return &InProcessClient{s, p} }
+func (s *Server) Client(p Principal) *InProcessClient {
+	return &InProcessClient{Server: s, Principal: p}
+}
 func (c *InProcessClient) CreateFolder(x context.Context, v FolderSpec) (Folder, error) {
 	return c.Server.CreateFolder(x, c.Principal, v)
 }
@@ -955,7 +974,10 @@ func (c *InProcessClient) Reserve(x context.Context, id string, r UploadRequest)
 	return c.Server.Reserve(x, c.Principal, id, r)
 }
 func (c *InProcessClient) Upload(x context.Context, id string, t Ticket, r io.Reader) error {
-	return c.Server.Upload(x, c.Principal, id, t, r)
+	return uploadDirect(x, &c.direct, t, r,
+		func() (DirectUpload, error) { return c.UploadURL(x, id, t) },
+		func() error { return c.UploadDone(x, id, t) },
+		func() error { return c.Server.Upload(x, c.Principal, id, t, r) })
 }
 func (c *InProcessClient) CancelUpload(x context.Context, id, tid string) error {
 	return c.Server.CancelUpload(x, c.Principal, id, tid)

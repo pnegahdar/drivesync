@@ -53,6 +53,23 @@ that ciphertext until expiry. The bytes remain encrypted and authenticated, and
 replicas send no authority credentials to the blob URL. Signed URLs must never
 appear in status, errors, or logs.
 
+Uploads work the same way when the store signs PUT URLs. The writer that holds
+an unsent ticket may claim it for a direct upload. The claim is authorized
+like an upload through the authority and returns a URL for exactly the
+ticket's size; a retry of the same claim signs a new URL under the same
+reservation. The replica PUTs only to public HTTPS addresses, with only the
+store's headers, and stops when the transfer window ends. The authority then
+reads the stored size: an exact match makes the ticket committable, and
+anything else retires it. A claimed blob stays charged and uncollected until
+its lease ends. Commit still inspects stored sizes.
+
+Issued URLs cannot be recalled. Until it expires, a URL can still PUT after its
+ticket was committed and its blob replaced and collected, which would leave an
+object nothing charges. Stores must therefore stage direct uploads: the URL
+names a staging key the bucket expires, and the store moves the object to the
+blob's key only when the authority settles the upload. A late PUT lands only in
+staging, where the bucket's expiry removes it.
+
 The same authorization and five-minute lifetime apply to packed file-list
 snapshots. They carry opaque paths and sealed metadata, never plaintext names
 or contents. The fixed blob key `snapshot` is derived data outside folder quota
