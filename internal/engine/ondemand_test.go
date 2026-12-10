@@ -619,7 +619,12 @@ func TestPlaceholderChmodWatcher(t *testing.T) {
 	ctx, cancel := context.WithCancel(syncCtx)
 	defer cancel()
 	wake := make(chan struct{}, 1)
-	stop, kind, e := watchDirectory(ctx, dir, wake)
+	stop, kind, e := watchDirectory(ctx, dir, func([]watchedPath) {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	})
 	if e != nil {
 		t.Fatal(e)
 	}

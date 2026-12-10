@@ -60,7 +60,7 @@ func (r *Replica) retryLater(row Row, e error) {
 	r.retryNotes[pid] = n
 	immediate := errors.Is(e, errDirectoryPending) || !isTransferError(e) && !errors.Is(e, errAfterDownload)
 	if d := r.retryDelay(n.Failures, immediate); d > 0 {
-		r.retryAt[pid] = r.now().Add(d)
+		r.retryAt[pid] = r.wallNow().Add(d)
 	} else {
 		delete(r.retryAt, pid)
 	}

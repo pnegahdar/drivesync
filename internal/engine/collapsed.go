@@ -419,6 +419,7 @@ func (r *Replica) prepareCollapsedMoves(local map[string]LocalFile) {
 				if e != nil {
 					r.blockLocal(old.Local)
 					r.addError(e)
+					r.scanTransient = r.scanTransient || transientFSError(e)
 					continue
 				}
 				local[next] = LocalFile{Path: next, Local: nextLocal, Hash: "directory", Directory: true, Mode: i.Mode}

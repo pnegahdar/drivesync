@@ -7,7 +7,6 @@ import (
 	"path"
 	"sort"
 	"strings"
-	"time"
 )
 
 // Entry is one path the replica tracks, read from local state without the network.
@@ -191,7 +190,7 @@ func (r *Replica) Fetch(ctx context.Context, patterns ...string) (FetchResult, e
 			result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: "remote content quarantined; Retry to try again"})
 			continue
 		}
-		if time.Now().Before(r.retryAt[row.PathID]) {
+		if r.now().Before(r.retryAt[row.PathID]) {
 			result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: "download retry backoff", RetryAt: r.retryAt[row.PathID]})
 			continue
 		}

@@ -12,7 +12,9 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
-func watchDirectory(ctx context.Context, dir string, wake chan<- struct{}) (func(), string, error) {
+// watchDirectory reports every event as a change of unknown paths. Linux
+// trees are still rescanned every RescanInterval: see watcherVouches.
+func watchDirectory(ctx context.Context, dir string, changed func([]watchedPath)) (func(), string, error) {
 	w, e := fsnotify.NewWatcher()
 	if e != nil {
 		return nil, "polling", e
@@ -64,18 +66,12 @@ func watchDirectory(ctx context.Context, dir string, wake chan<- struct{}) (func
 				if event.Op&fsnotify.Create != 0 {
 					add(event.Name)
 				}
-				select {
-				case wake <- struct{}{}:
-				default:
-				}
+				changed(nil)
 			case _, ok := <-w.Errors:
 				if !ok {
 					return
 				}
-				select {
-				case wake <- struct{}{}:
-				default:
-				}
+				changed(nil)
 			}
 		}
 	}()

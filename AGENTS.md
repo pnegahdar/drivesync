@@ -88,8 +88,11 @@ Support pure-Go Linux and macOS builds. Security takes priority over convenience
   pricing. Allocations persist until deletion and cleanup.
 - Sync parents of a new directory before acknowledging it. Match ignores under
   NFC and case folding, and revisit skipped rows after a rule change.
-- macOS uses FSEvents through purego. Linux uses inotify. Periodic rescans
-  remain the safety net. A kqueue watch per file is not sufficient.
+- macOS uses FSEvents through purego. Linux uses inotify. On macOS a quiet
+  tree is scanned only on watcher events (lost events included), after sleep or
+  a reopened root, and hourly as the safety net. Linux trees, and any tree no
+  watcher fully sees, are rescanned every `RescanInterval` (see
+  `watcherVouches`). A kqueue watch per file is not sufficient.
 - A background pass may skip the authority only while a recent poll confirmed
   the replica's version and no local state waits on a pull. When in doubt, ask.
   Ask anyway at start, every five minutes, and after a failed poll, a failed

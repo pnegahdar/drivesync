@@ -103,7 +103,12 @@ type Folder struct {
 // all synced trees; its default is a folder/root directory in the user's cache.
 // Manual disables automatic sync; Sync remains available explicitly.
 type Options struct {
-	Name, StateDir                          string
+	Name, StateDir string
+	// RescanInterval is how often a replica rescans its whole tree while no
+	// watcher vouches for it (none started, or one with known gaps, as on
+	// Linux) or local work is left over; zero selects 30 s. On
+	// macOS a quiet tree is scanned only after FSEvents reports a change or
+	// lost events, after sleep or a reopened root, and hourly.
 	Debounce, RescanInterval, RetryInterval time.Duration
 	Ignore                                  []string
 	Manual                                  bool

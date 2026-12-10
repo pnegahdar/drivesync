@@ -9,13 +9,16 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -43,6 +46,11 @@ type Rejection struct {
 	Path, Reason string
 	Hash         string
 	RetryAt      time.Time
+	Local        string // where the file is, for a retry by path
+	// retry marks a refusal only time can lift (quota, access, a failed
+	// transfer), retried at RetryAt by path. Other rejections are local (a
+	// name, a clash, an unreadable file): the file changing brings a scan.
+	retry bool
 }
 type QuarantinedRow struct {
 	Path    string
@@ -151,14 +159,23 @@ type Replica struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 	done              chan struct{}
-	wake              chan struct{}
-	remote            remoteState // guarded by mu
+	wake              chan struct{} // the listener saw news, or Retry
+	changed           chan struct{} // the watcher saw a change under the root
+	rescheduled       chan struct{} // a deadline was set outside a pass
+	remote            remoteState   // guarded by mu
+	local             localState    // guarded by mu
 	fullInterval      time.Duration
 	now               func() time.Time
+	mono              func() time.Time // a reading that pauses during sleep, unlike now's wall time
 	after             func(time.Duration) <-chan time.Time
 	writable          bool      // the role the last GetFolder answered, under syncMu
 	lastFull          time.Time // when the last successful full check began, under syncMu
-	watcherClose      func()
+	lastPass          time.Time // when the last pass began, under syncMu
+	lastScan          time.Time // when the last whole-tree scan began, under syncMu
+	localSettled      bool      // the last scan found nothing to do locally, under syncMu
+	scanTransient     bool      // the last scan left something only another scan retries (a transient skip, a failed move), under syncMu
+	scans             atomic.Int64
+	watcherClose      func() // guarded by mu
 	closed            sync.Once
 }
 
@@ -290,7 +307,7 @@ func Attach(ctx context.Context, c Client, id string, k FolderKey, dir string, o
 		}
 	}
 	rctx, cancel := context.WithCancel(context.Background())
-	r := &Replica{missingDeferred: map[string]uint64{}, tombstones: map[string]uint64{}, retryAt: map[string]time.Time{}, retryNotes: map[string]retryNote{}, session: session, quarantine: map[string]Row{}, ignoredRows: map[string]Row{}, retryRows: map[string]Row{}, blockedLocal: map[string]bool{}, client: c, folder: id, key: k, dir: dir, opts: o, root: root, db: db, lock: lock, index: map[string]IndexEntry{}, byID: map[[32]byte]string{}, byLocal: map[string]string{}, byFold: map[string]string{}, rejected: map[string]Rejection{}, ctx: rctx, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1), fullInterval: fullCheckInterval, now: time.Now, after: time.After}
+	r := &Replica{missingDeferred: map[string]uint64{}, tombstones: map[string]uint64{}, retryAt: map[string]time.Time{}, retryNotes: map[string]retryNote{}, session: session, quarantine: map[string]Row{}, ignoredRows: map[string]Row{}, retryRows: map[string]Row{}, blockedLocal: map[string]bool{}, client: c, folder: id, key: k, dir: dir, opts: o, root: root, db: db, lock: lock, index: map[string]IndexEntry{}, byID: map[[32]byte]string{}, byLocal: map[string]string{}, byFold: map[string]string{}, rejected: map[string]Rejection{}, ctx: rctx, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1), changed: make(chan struct{}, 1), rescheduled: make(chan struct{}, 1), fullInterval: fullCheckInterval, now: time.Now, mono: time.Now, after: time.After}
 	r.holdRoot(root)
 	r.downloadSlots = make(chan struct{}, o.Downloads)
 	r.stagingChanged = make(chan struct{})
@@ -418,16 +435,7 @@ func Attach(ctx context.Context, c Client, id string, k FolderKey, dir string, o
 		r.status.Watcher = "manual"
 		close(r.done)
 	} else {
-		closeWatch, kind, e := watchDirectory(rctx, dir, r.wake)
-		if e != nil {
-			r.addError(e)
-			kind = "polling"
-		}
-		r.watcherClose = closeWatch
-		r.status.Watcher = kind
-		initialVersion := r.version
-		go r.run()
-		go r.listen(initialVersion)
+		r.start()
 	}
 	return r, nil
 }
@@ -474,12 +482,11 @@ func (r *Replica) Close() error {
 	var e error
 	r.closed.Do(func() {
 		r.cancel()
-		if r.watcherClose != nil {
-			r.watcherClose()
-		}
+		r.stopWatching()
 		<-r.done
 		r.syncMu.Lock()
 		defer r.syncMu.Unlock()
+		r.stopWatching() // one a pass or Retry replaced meanwhile
 		e = r.db.Close()
 		if ce := r.root.Close(); e == nil {
 			e = ce
@@ -496,10 +503,13 @@ func (r *Replica) Close() error {
 func (r *Replica) RetryRejected() {
 	r.syncMu.Lock()
 	r.requireFull()
+	r.requireScan()
 	r.allowMassDelete = true
 	if r.validRoot() != nil {
 		if e := r.rebindRoot(); e != nil {
 			r.addError(e)
+		} else {
+			r.rewatch()
 		}
 	}
 	r.retryAt = map[string]time.Time{}
@@ -525,6 +535,7 @@ func (r *Replica) listen(v uint64) {
 			if r.ctx.Err() != nil {
 				return
 			}
+			r.reschedule() // the next pass asks the authority
 			r.addError(e)
 			select {
 			case <-r.ctx.Done():
@@ -538,7 +549,7 @@ func (r *Replica) listen(v uint64) {
 			}
 			continue
 		}
-		// A poll that ended unchanged is not news. Rescans stay on their timer.
+		// A poll that ended unchanged is not news.
 		newer := n > v
 		v = n
 		if !newer {
@@ -547,41 +558,6 @@ func (r *Replica) listen(v uint64) {
 		select {
 		case r.wake <- struct{}{}:
 		default:
-		}
-	}
-}
-func (r *Replica) run() {
-	defer close(r.done)
-	ticker := time.NewTicker(r.opts.RescanInterval)
-	defer ticker.Stop()
-	_ = r.syncPass(r.ctx, true)
-	for {
-		select {
-		case <-r.ctx.Done():
-			return
-		case <-ticker.C:
-			_ = r.syncPass(r.ctx, true)
-		case <-r.wake:
-			timer := time.NewTimer(r.opts.Debounce)
-		debounce:
-			for {
-				select {
-				case <-r.ctx.Done():
-					timer.Stop()
-					return
-				case <-r.wake:
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-					timer.Reset(r.opts.Debounce)
-				case <-timer.C:
-					break debounce
-				}
-			}
-			_ = r.syncPass(r.ctx, true)
 		}
 	}
 }
@@ -679,6 +655,8 @@ func (r *Replica) remotePath(local string) string {
 }
 
 func (r *Replica) ScanLocal() (map[string]LocalFile, error) {
+	r.scans.Add(1)
+	r.scanTransient = false
 	out := map[string]LocalFile{}
 	r.scanPlaceholders()
 	r.blockedLocal = map[string]bool{}
@@ -864,7 +842,21 @@ func (r *Replica) syncPass(ctx context.Context, background bool) error {
 		return e
 	}
 	started, required := r.wallNow(), r.takeFull()
-	checked, e := r.sync(ctx, background, required)
+	work, events := r.localDue()
+	if !background {
+		work = localWalk
+	}
+	checked, e := r.sync(ctx, background, required, work)
+	r.lastPass = started
+	switch {
+	case work == localWalk:
+		r.noteScan(started, events, r.localSettled)
+	case work == localRetry && !r.localSettled:
+		// The retries' times are behind lastPass now, so only a scan finds
+		// what this pass failed to land or park again. A pass that stopped
+		// early never settled.
+		r.requireScan()
+	}
 	if e != nil {
 		r.addError(e)
 	}
@@ -892,11 +884,15 @@ func (r *Replica) syncPass(ctx context.Context, background bool) error {
 }
 
 // sync reports whether it checked the folder and its changes with the authority.
-func (r *Replica) sync(ctx context.Context, background, required bool) (checked bool, err error) {
+// work says what to do with the tree. localSettled reports whether a whole
+// scan found nothing to do.
+func (r *Replica) sync(ctx context.Context, background, required bool, work localWork) (checked bool, err error) {
+	r.localSettled = false
 	if e := r.validRoot(); e != nil {
 		if r.reopenSameRoot() != nil {
 			return checked, e
 		}
+		r.rewatch()
 		if e = r.validRoot(); e != nil {
 			return checked, e
 		}
@@ -913,9 +909,12 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 	}
 	r.ruleSnap = rules
 	defer func() { r.ruleSnap = nil }()
+	r.watchRules(rules)
 	var firstError error
+	failures := 0
 	record := func(e error) {
 		if e != nil {
+			failures++
 			r.addError(e)
 			if firstError == nil {
 				firstError = e
@@ -935,20 +934,41 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 			return checked, pullErr
 		}
 	}
+	if work == localNone {
+		// The watcher vouches for the tree: nothing changed locally since a
+		// scan found nothing to do, so only the authority can have news.
+		if e := r.refreshGuides(); e != nil {
+			record(e)
+		}
+		return checked, firstError
+	}
 	// touched means the authority answered a write in a way the final pull must
 	// settle: a commit, whatever its result, or a lost or busy reservation.
 	touched := false
-	record(r.prepareRemoteOnly(ctx))
-	record(r.hydrateRequested(ctx))
-	local, e := r.ScanLocal()
-	if e != nil {
-		return checked, e
+	localFailures := failures
+	// A retry pass looks only at the files whose retry came due. Absent files
+	// say nothing about the rest of the tree, so it neither deletes nor
+	// matches renames; the watcher brings a scan for those.
+	partial := work == localRetry
+	var local map[string]LocalFile
+	var deleteErr, e error
+	due, hydrated := 0, false
+	if partial {
+		record(r.hydrateRequested(ctx))
+		hydrated = failures == localFailures
+		local, due = r.inspectRejections()
+	} else {
+		record(r.prepareRemoteOnly(ctx))
+		record(r.hydrateRequested(ctx))
+		if local, e = r.ScanLocal(); e != nil {
+			return checked, e
+		}
+		r.includeRemoteOnly(local)
+		r.prepareCollapsedMoves(local)
+		r.hydrateMoves(ctx, local)
+		deleteErr = r.deleteSafety(local)
+		record(deleteErr)
 	}
-	r.includeRemoteOnly(local)
-	r.prepareCollapsedMoves(local)
-	r.hydrateMoves(ctx, local)
-	deleteErr := r.deleteSafety(local)
-	record(deleteErr)
 
 	paths := make([]string, 0, len(local))
 	var up int64
@@ -964,9 +984,11 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 		}
 		return strings.Count(paths[i], "/") < strings.Count(paths[j], "/")
 	})
-	r.mu.Lock()
-	r.status.PendingUpBytes = up
-	r.mu.Unlock()
+	if !partial {
+		r.mu.Lock()
+		r.status.PendingUpBytes = up
+		r.mu.Unlock()
+	}
 	renames := map[string]string{}
 	heldDeletes := map[string]bool{}
 	// Build candidate indexes once. Scan contains exact on-disk spelling and
@@ -980,7 +1002,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 	for old, i := range r.index {
 		oldPID, _ := PathID(r.key, r.folder, old)
 		_, remotePending := r.retryRows[oldPID]
-		if deleteErr != nil || i.Deleted || i.Awaiting || remotePending || r.localBlocked(old) || presentLocal[i.Local] || r.ignore(i.Local, i.Directory, r.patterns()) {
+		if partial || deleteErr != nil || i.Deleted || i.Awaiting || remotePending || r.localBlocked(old) || presentLocal[i.Local] || r.ignore(i.Local, i.Directory, r.patterns()) {
 			continue
 		}
 		hashes[i.hashString()] = append(hashes[i.hashString()], old)
@@ -1145,7 +1167,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 			}
 			if isLimit(e) {
 				for p, v := range snapshots {
-					r.reject(p, v.Hash, e)
+					r.reject(p, v.Local, v.Hash, e, true)
 				}
 			} else {
 				record(e)
@@ -1194,11 +1216,11 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 		r.mu.Lock()
 		rej, blocked := r.rejected[p]
 		r.mu.Unlock()
-		if blocked && rej.Hash == v.Hash && time.Now().Before(rej.RetryAt) {
+		if blocked && rej.Hash == v.Hash && r.now().Before(rej.RetryAt) {
 			continue
 		}
 		if !r.writable {
-			r.reject(p, v.Hash, ErrDenied)
+			r.reject(p, v.Local, v.Hash, ErrDenied, true)
 			continue
 		}
 		if v.Directory {
@@ -1230,7 +1252,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 		if e != nil {
 			var l *LimitError
 			if errors.As(e, &l) || errors.Is(e, ErrQuota) {
-				r.reject(p, v.Hash, e)
+				r.reject(p, v.Local, v.Hash, e, true)
 				continue
 			}
 			if errors.Is(e, ErrBusy) {
@@ -1282,7 +1304,9 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 		if e != nil {
 			src.Close()
 			_ = r.client.CancelUpload(ctx, r.folder, t.ID)
-			r.reject(p, v.Hash, e)
+			// A transient open failure (too many open files, an I/O error)
+			// retries by path; any other waits for the file to change.
+			r.reject(p, v.Local, v.Hash, e, transientFSError(e))
 			record(e)
 			continue
 		}
@@ -1310,7 +1334,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 			}
 			var pe *os.PathError
 			if isTransferError(e) || errors.As(e, &pe) {
-				r.reject(p, v.Hash, e)
+				r.reject(p, v.Local, v.Hash, e, true)
 			}
 			record(e)
 			continue
@@ -1339,7 +1363,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 	// Missing tracked files become CAS tombstones. A failed delete restores the winner on pull.
 	deleted := []string{}
 	for p, v := range r.index {
-		if _, ok := local[p]; !ok && !v.Deleted && !v.Awaiting && !heldDeletes[p] && !r.localBlocked(p) && deleteErr == nil {
+		if _, ok := local[p]; !ok && !partial && !v.Deleted && !v.Awaiting && !heldDeletes[p] && !r.localBlocked(p) && deleteErr == nil {
 			if !r.writable || r.ignore(v.Local, v.Directory, r.patterns()) || r.rejectedSameHash(v.hashString()) {
 				continue
 			}
@@ -1347,6 +1371,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 		}
 	}
 	sort.Slice(deleted, func(i, j int) bool { return len(deleted[i]) > len(deleted[j]) })
+	deletes := deleted
 
 	for len(deleted) > 0 {
 		n := min(len(deleted), 256)
@@ -1407,8 +1432,21 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 			}
 		}
 	}
+	if partial {
+		// Every due path must have landed or parked again until a later
+		// retry. One gone, ignored, blocked or unreadable is a scan's to judge.
+		// An upload that failed and parked again (storage down) retries on
+		// its own time, so its error doesn't ask for a scan.
+		r.localSettled = hydrated && len(local) == due && r.localDone(local, slices.Collect(maps.Keys(local)), nil)
+	} else {
+		r.localSettled = !r.scanTransient && deleteErr == nil && failures == localFailures && r.localDone(local, paths, deletes)
+	}
 	if !background || touched || firstError != nil || !r.current() {
-		record(r.pull(ctx, local))
+		whole := local
+		if partial {
+			whole = nil
+		}
+		record(r.pull(ctx, whole))
 	}
 	if deleteErr == nil && r.allowMassDelete {
 		files, bytes := r.presentContent(local)
@@ -1433,6 +1471,33 @@ func (r *Replica) sync(ctx context.Context, background, required bool) (checked 
 		record(e)
 	}
 	return checked, firstError
+}
+
+// localDone reports whether a scan's local work all landed: every changed
+// path is in the index as scanned, or parked until its rejection's retry, and
+// every missing path is a tombstone. Anything else (a busy reservation, a
+// conflict, a delete waiting on a remote row) needs another scan, which no
+// watcher event will ask for. The caller holds syncMu.
+func (r *Replica) localDone(local map[string]LocalFile, paths, deletes []string) bool {
+	for _, p := range paths {
+		v := local[p]
+		if i, ok := r.index[p]; ok && sameFile(v, i) {
+			continue
+		}
+		r.mu.Lock()
+		rej, parked := r.rejected[p]
+		r.mu.Unlock()
+		// A local rejection waits for the file to change; a retry for its time.
+		if !parked || rej.Hash != v.Hash || rej.retry && !r.now().Before(rej.RetryAt) {
+			return false
+		}
+	}
+	for _, p := range deletes {
+		if i, ok := r.index[p]; ok && !i.Deleted {
+			return false
+		}
+	}
+	return true
 }
 
 // pull reconciles exactly the delta supplied by the authority, including Full
@@ -1757,23 +1822,52 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 	r.status.Version = r.version
 	r.status.Quarantined = r.quarantinedStatus()
 	r.status.LastSync = time.Now()
-	remaining := int64(0)
-	for p, v := range local {
-		if i, ok := r.index[p]; !ok || !sameFile(v, i) {
-			if _, e := r.root.Lstat(v.Local); e == nil {
-				remaining += SealedSize(v.Size)
+	// Without a whole scan's files, what waits to upload is the last scan's.
+	if local != nil {
+		remaining := int64(0)
+		for p, v := range local {
+			if i, ok := r.index[p]; !ok || !sameFile(v, i) {
+				if _, e := r.root.Lstat(v.Local); e == nil {
+					remaining += SealedSize(v.Size)
+				}
 			}
 		}
+		r.status.PendingUpBytes = remaining
 	}
-	r.status.PendingUpBytes = remaining
 	r.status.PendingDownBytes = 0
 	r.mu.Unlock()
 	return firstError
 }
-func (r *Replica) reject(p, h string, e error) {
+
+// reject keeps a local file from uploading until RetryAt. retry says only
+// time can lift the refusal, so the file is tried again then by path.
+func (r *Replica) reject(p, local, h string, e error, retry bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.rejected[p] = Rejection{p, e.Error(), h, time.Now().Add(r.opts.RetryInterval)}
+	r.rejected[p] = Rejection{Path: p, Reason: e.Error(), Hash: h, RetryAt: r.wallNow().Add(r.opts.RetryInterval), Local: local, retry: retry}
+}
+
+// inspectRejections reads again the files whose upload retry came due, and
+// says how many came due. One gone, blocked, ignored or unreadable is left
+// out, and the pass leaves the tree to a scan. The caller holds syncMu.
+func (r *Replica) inspectRejections() (map[string]LocalFile, int) {
+	out := map[string]LocalFile{}
+	r.mu.Lock()
+	prior := r.scanHashes
+	r.mu.Unlock()
+	due := r.dueRejections()
+	for p, local := range due {
+		if r.localBlocked(p) {
+			continue
+		}
+		// Directories too: a read-only or quota refusal parks a folder's
+		// creation like a file's upload.
+		v, e := r.inspectScan(p, local, prior, map[string]scanHash{})
+		if e == nil && !r.ignore(local, v.Directory, r.patterns()) {
+			out[p] = v
+		}
+	}
+	return out, len(due)
 }
 func (r *Replica) preserve(local string) (string, error) {
 	if e := r.safe(local); e != nil {

@@ -7,6 +7,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 // verifiedDir is a directory reached from the attachment root one component
@@ -296,9 +297,25 @@ type localScan struct {
 	seen        map[string]bool
 }
 
+// skip blocks local for this scan. A transient error leaves the tree
+// unsettled, so the next pass looks again; a lasting one waits for a change.
 func (s *localScan) skip(local string, e error) {
 	s.r.blockLocal(local)
 	s.skipped = append(s.skipped, local+": "+e.Error())
+	if transientFSError(e) {
+		s.r.scanTransient = true
+	}
+}
+
+// transientFSError reports an error that says nothing about the entry: out
+// of descriptors, memory or buffers, an I/O error, or an interrupted call.
+func transientFSError(e error) bool {
+	for _, n := range []syscall.Errno{syscall.EMFILE, syscall.ENFILE, syscall.EIO, syscall.EINTR, syscall.EAGAIN, syscall.ENOMEM, syscall.ENOBUFS, syscall.ETIMEDOUT} {
+		if errors.Is(e, n) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *localScan) add(p string, v LocalFile) {
@@ -307,8 +324,8 @@ func (s *localScan) add(p string, v LocalFile) {
 		delete(s.out, p)
 		r.blockLocal(v.Local)
 		r.blockLocal(prior.Local)
-		r.reject(v.Local, v.Hash, fmt.Errorf("ambiguous remote path %s", p))
-		r.reject(prior.Local, prior.Hash, fmt.Errorf("ambiguous remote path %s", p))
+		r.reject(v.Local, v.Local, v.Hash, fmt.Errorf("ambiguous remote path %s", p), false)
+		r.reject(prior.Local, prior.Local, prior.Hash, fmt.Errorf("ambiguous remote path %s", p), false)
 		return
 	}
 	if !r.localBlocked(p) {
@@ -375,7 +392,7 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 		p := r.remotePath(local)
 		if _, err := NormalizePath(p); err != nil {
 			r.blockLocal(local)
-			r.reject(local, r.hashUnportable(local), fmt.Errorf("name is not portable; remove reserved characters/names or shorten components (255 bytes): %w", err))
+			r.reject(local, local, r.hashUnportable(local), fmt.Errorf("name is not portable; remove reserved characters/names or shorten components (255 bytes): %w", err), false)
 			return nil
 		}
 		if prior, ok := r.index[p]; !ok || !prior.Deleted || !prior.Directory {
@@ -398,7 +415,7 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 	p := r.remotePath(local)
 	if _, err := NormalizePath(p); err != nil {
 		r.blockLocal(local)
-		r.reject(local, r.hashUnportable(local), fmt.Errorf("name is not portable; remove reserved characters/names or shorten components (255 bytes): %w", err))
+		r.reject(local, local, r.hashUnportable(local), fmt.Errorf("name is not portable; remove reserved characters/names or shorten components (255 bytes): %w", err), false)
 		return nil
 	}
 	var v LocalFile

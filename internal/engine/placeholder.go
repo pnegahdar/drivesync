@@ -9,7 +9,6 @@ import (
 	"os"
 	"path"
 	"sort"
-	"time"
 
 	"github.com/zeebo/blake3"
 )
@@ -264,8 +263,13 @@ func (r *Replica) placeholderRetry(i IndexEntry, e error) {
 	} else {
 		r.retryRows[row.PathID] = row
 		if isTransferError(e) || errors.Is(e, errAfterDownload) {
-			r.retryAt[row.PathID] = time.Now().Add(r.opts.RetryInterval)
+			r.retryAt[row.PathID] = r.wallNow().Add(r.opts.RetryInterval)
+		} else {
+			// No time to retry at: the next scan's hydration retries it. A
+			// pass records the failure itself; Fetch fails outside one.
+			r.requireScan()
 		}
+		r.reschedule() // Fetch sets these outside a pass
 	}
 	kind := "retry"
 	if errors.Is(e, ErrIntegrity) {
@@ -322,7 +326,7 @@ func (r *Replica) hydrateRequested(ctx context.Context) error {
 		if q, ok := r.quarantine[row.PathID]; ok && q.Version == row.Version {
 			continue
 		}
-		if time.Now().Before(r.retryAt[row.PathID]) {
+		if r.now().Before(r.retryAt[row.PathID]) {
 			continue
 		}
 		if i.RemoteOnly {
@@ -392,7 +396,7 @@ func (r *Replica) hydrateMoves(ctx context.Context, local map[string]LocalFile) 
 		}
 		var e error
 		row := r.contentRow(i)
-		if time.Now().Before(r.retryAt[row.PathID]) {
+		if r.now().Before(r.retryAt[row.PathID]) {
 			e = ErrBusy
 		} else if _, bad := r.quarantine[row.PathID]; bad {
 			e = ErrIntegrity
@@ -412,6 +416,9 @@ func (r *Replica) hydrateMoves(ctx context.Context, local map[string]LocalFile) 
 			r.blockLocal(v.Local)
 			delete(local, p)
 			r.placeholderRetry(i, e)
+			// Only a scan sees the move again; a retry pass hydrates in place.
+			// Quarantined content waits for Retry, which asks for a scan.
+			r.scanTransient = r.scanTransient || !errors.Is(e, ErrIntegrity)
 		}
 	}
 }

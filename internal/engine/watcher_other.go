@@ -4,6 +4,6 @@ package engine
 
 import "context"
 
-func watchDirectory(ctx context.Context, dir string, wake chan<- struct{}) (func(), string, error) {
+func watchDirectory(ctx context.Context, dir string, changed func([]watchedPath)) (func(), string, error) {
 	return func() {}, "polling", nil
 }

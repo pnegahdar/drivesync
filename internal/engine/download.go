@@ -387,7 +387,7 @@ func (r *Replica) needsDownload(row Row, m FileMetadata) bool {
 	if q, ok := r.quarantine[row.PathID]; ok && q.Version == row.Version {
 		return false
 	}
-	if prior, ok := r.retryRows[row.PathID]; ok && prior.Version == row.Version && time.Now().Before(r.retryAt[row.PathID]) {
+	if prior, ok := r.retryRows[row.PathID]; ok && prior.Version == row.Version && r.now().Before(r.retryAt[row.PathID]) {
 		return false
 	}
 	i, known := r.index[m.Path]

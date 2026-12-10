@@ -5,7 +5,9 @@ package engine
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -19,7 +21,7 @@ var macEvents struct {
 	once          sync.Once
 	err           error
 	callback      uintptr
-	channels      sync.Map
+	handlers      sync.Map
 	next          atomic.Uint64
 	stringCreate  func(uintptr, string, uint32) uintptr
 	arrayCreate   func(uintptr, unsafe.Pointer, int64, uintptr) uintptr
@@ -71,24 +73,42 @@ func initMacEvents() {
 		bind(&macEvents.invalidate, cs, "FSEventStreamInvalidate")
 		bind(&macEvents.streamRelease, cs, "FSEventStreamRelease")
 		if macEvents.err == nil {
-			macEvents.callback = purego.NewCallback(func(stream, info, num, paths, flags, ids uintptr) {
-				if v, ok := macEvents.channels.Load(info); ok {
-					select {
-					case v.(chan<- struct{}) <- struct{}{}:
-					default:
-					}
+			macEvents.callback = purego.NewCallback(func(stream, info, num uintptr, paths, flags unsafe.Pointer, ids uintptr) {
+				if v, ok := macEvents.handlers.Load(info); ok {
+					v.(func(int, unsafe.Pointer, unsafe.Pointer))(int(num), paths, flags)
 				}
 			})
 		}
 	})
 }
-func watchDirectory(ctx context.Context, dir string, wake chan<- struct{}) (func(), string, error) {
+
+// FSEvents event flags (FSEvents.h). The first group says events were lost
+// or coalesced, or the root itself moved or was (un)mounted: such an event names
+// no usable path, and the whole tree must be scanned.
+const (
+	fsEventsLost        = 0x01 | 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80 // MustScanSubDirs, UserDropped, KernelDropped, EventIdsWrapped, RootChanged, Mount, Unmount
+	fsEventsHistoryDone = 0x10
+	fsEventsItemIsDir   = 0x20000
+)
+
+// watchDirectory calls changed with the paths, relative to dir, that an
+// FSEvents callback names, or with nil when the callback can't say: lost or
+// coalesced events (MustScanSubDirs, UserDropped, KernelDropped), the root
+// moved (RootChanged) or a path outside the root.
+func watchDirectory(ctx context.Context, dir string, changed func([]watchedPath)) (func(), string, error) {
 	initMacEvents()
 	if macEvents.err != nil {
 		return nil, "polling", macEvents.err
 	}
+	// FSEvents names paths as resolved, such as /private/var for /var.
+	roots := []string{filepath.Clean(dir)}
+	if resolved, e := filepath.EvalSymlinks(dir); e == nil && resolved != roots[0] {
+		roots = append(roots, resolved)
+	}
 	handle := uintptr(macEvents.next.Add(1))
-	macEvents.channels.Store(handle, wake)
+	macEvents.handlers.Store(handle, func(num int, paths, flags unsafe.Pointer) {
+		changed(fsEventPaths(roots, num, paths, flags))
+	})
 	ready := make(chan error, 1)
 	done := make(chan struct{})
 	var loop uintptr
@@ -97,7 +117,7 @@ func watchDirectory(ctx context.Context, dir string, wake chan<- struct{}) (func
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		defer close(done)
-		defer macEvents.channels.Delete(handle)
+		defer macEvents.handlers.Delete(handle)
 		p := macEvents.stringCreate(0, dir, 0x08000100)
 		if p == 0 {
 			ready <- errors.New("FSEvents path allocation failed")
@@ -152,4 +172,55 @@ func watchDirectory(ctx context.Context, dir string, wake chan<- struct{}) (func
 		}
 	}()
 	return closeWatch, "FSEvents", nil
+}
+
+// fsEventPaths reads one callback's paths (char ** without
+// kFSEventStreamCreateFlagUseCFTypes) and flags, or returns nil when any
+// event can't name what changed.
+func fsEventPaths(roots []string, num int, paths, flags unsafe.Pointer) []watchedPath {
+	if num <= 0 || paths == nil || flags == nil {
+		return nil
+	}
+	names := unsafe.Slice((**byte)(paths), num)
+	kinds := unsafe.Slice((*uint32)(flags), num)
+	out := make([]watchedPath, 0, num)
+	for i := range num {
+		if kinds[i] == fsEventsHistoryDone {
+			continue
+		}
+		if kinds[i]&fsEventsLost != 0 {
+			return nil
+		}
+		rel, ok := relativeTo(roots, strings.TrimSuffix(cString(names[i]), "/"))
+		if !ok {
+			return nil
+		}
+		out = append(out, watchedPath{Rel: rel, Dir: kinds[i]&fsEventsItemIsDir != 0})
+	}
+	return out
+}
+
+// relativeTo returns abs relative to the first root holding it. A
+// case-insensitive volume may spell the root differently from dir.
+func relativeTo(roots []string, abs string) (string, bool) {
+	for _, root := range roots {
+		if len(abs) == len(root) && strings.EqualFold(abs, root) {
+			return ".", true
+		}
+		if len(abs) > len(root)+1 && abs[len(root)] == '/' && strings.EqualFold(abs[:len(root)], root) {
+			return abs[len(root)+1:], true
+		}
+	}
+	return "", false
+}
+
+func cString(p *byte) string {
+	if p == nil {
+		return ""
+	}
+	n := 0
+	for *(*byte)(unsafe.Add(unsafe.Pointer(p), n)) != 0 {
+		n++
+	}
+	return string(unsafe.Slice(p, n))
 }
