@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"sort"
@@ -183,6 +184,17 @@ func (r *Replica) refreshGuides() error {
 				fmt.Fprintf(&b, "%s (%s)\n", path.Base(child), guideSize(i.Size))
 			}
 		}
+		// An unchanged guide is left alone: its rewrite is a watcher event that
+		// would wake the next pass, and a pass that dirties guides again loops.
+		if r.guideCurrent(local, b.String()) {
+			paths = append(paths, local)
+			continue
+		}
+		// Something else holds the guide's name, such as the person's own
+		// directory: leave it, before a temp file wakes the watcher for nothing.
+		if info, e := r.root.Lstat(local); e == nil && !info.Mode().IsRegular() {
+			continue
+		}
 		temp := path.Join(path.Dir(local), ".drivesync-tmp-"+randomID())
 		f, e := r.root.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if e != nil {
@@ -219,6 +231,22 @@ func (r *Replica) refreshGuides() error {
 		r.guidesDirty = false
 	}
 	return e
+}
+
+// guideCurrent reports that local is a regular file holding exactly want.
+func (r *Replica) guideCurrent(local, want string) bool {
+	info, e := r.root.Lstat(local)
+	if e != nil || !info.Mode().IsRegular() || info.Size() != int64(len(want)) {
+		return false
+	}
+	f, e := openLocal(r.root, local)
+	if e != nil {
+		return false
+	}
+	defer f.Close()
+	got := make([]byte, len(want)+1)
+	n, _ := io.ReadFull(f, got)
+	return n == len(want) && string(got[:n]) == want
 }
 
 func guideCount(files int64) string {
