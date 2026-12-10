@@ -16,10 +16,13 @@ func (r *Replica) reconcileFull(d *Delta) {
 	for _, row := range d.Rows {
 		present[row.PathID] = row
 	}
-	for _, set := range []map[string]Row{r.retryRows, r.ignoredRows, r.quarantine} {
+	for n, set := range []map[string]Row{r.retryRows, r.ignoredRows, r.quarantine} {
 		for pid, row := range set {
 			current, ok := present[pid]
 			if !ok || current.Version != row.Version {
+				if n == 0 {
+					r.dropRetry(pid)
+				}
 				delete(set, pid)
 			}
 		}

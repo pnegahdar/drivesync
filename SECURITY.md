@@ -155,7 +155,8 @@ sizes, hashes, modes and blob references from authenticated metadata live in
 private replica state. Ordinary
 unprivileged reads fail until `Fetch` authenticates and publishes the content.
 Privileged processes can bypass permissions and must consult replica state.
-Scans identify placeholders by device and inode and never upload their empty
+Scans identify placeholders by inode on the root's current device, since a
+volume's device number can change between mounts, and never upload their empty
 bytes. A move is hydrated before its atomic rename commit. An empty `0000`
 file matching an authenticated incoming row can be adopted as its placeholder;
 other unrecognized empty `0000` files are skipped. Unlocking a placeholder

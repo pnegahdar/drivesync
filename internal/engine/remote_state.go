@@ -81,8 +81,8 @@ func (r *Replica) current() bool {
 		return false
 	}
 	now := r.now()
-	for pid := range r.retryRows {
-		if !now.Before(r.retryAt[pid]) {
+	for pid, row := range r.retryRows {
+		if pullRetries(row) && !now.Before(r.retryAt[pid]) {
 			return false
 		}
 	}

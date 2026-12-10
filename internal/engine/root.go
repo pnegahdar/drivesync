@@ -272,6 +272,16 @@ func (r *Replica) validRoot() error {
 	return nil
 }
 
+// holdRoot makes root the attachment's handle. An open handle pins its mount,
+// so its device number holds until the next handle replaces it.
+func (r *Replica) holdRoot(root *os.Root) {
+	r.root = root
+	r.rootDev = 0
+	if info, e := root.Stat("."); e == nil {
+		r.rootDev = device(info)
+	}
+}
+
 func samePersistentIdentity(a, b rootIdentity) bool {
 	a.Device, b.Device = 0, 0
 	return a == b
@@ -302,7 +312,7 @@ func lockExisting(name string) (*os.File, error) {
 // saved identity. A volume that mounts after startup keeps its index.
 func (r *Replica) reopenSameRoot() error {
 	id, e := identifyRoot(r.dir)
-	if e != nil || id != r.identity {
+	if e != nil || !samePersistentIdentity(id, r.identity) {
 		return ErrInvalid
 	}
 	root, e := os.OpenRoot(r.dir)
@@ -321,7 +331,7 @@ func (r *Replica) reopenSameRoot() error {
 		return e
 	}
 	r.root.Close()
-	r.root = root
+	r.holdRoot(root)
 	if r.rootLock != nil {
 		r.rootLock.Close()
 	}
@@ -583,7 +593,7 @@ func (r *Replica) rebindRoot() error {
 		return e
 	}
 	r.root.Close()
-	r.root = root
+	r.holdRoot(root)
 	root = nil
 	if lock != nil {
 		r.rootLock.Close()

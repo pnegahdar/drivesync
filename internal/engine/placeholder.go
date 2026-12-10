@@ -14,10 +14,15 @@ import (
 	"github.com/zeebo/blake3"
 )
 
-type placeholderID struct{ dev, ino uint64 }
+// fileID names a file within one process. A saved index entry keeps only its
+// inode as identity: the volume's st_dev can change between mounts.
+type fileID struct{ dev, ino uint64 }
 
+// ownsPlaceholder matches the saved inode on the root's current device, never
+// the saved device: a renumbered volume must not turn every placeholder into a
+// foreign copy that blocks its deletes and fetches.
 func (r *Replica) ownsPlaceholder(i IndexEntry, info os.FileInfo) bool {
-	return i.Placeholder && !i.RemoteOnly && !i.Deleted && info.Mode().IsRegular() && info.Size() == 0 && device(info) == i.Dev && inodeOf(info) == i.Inode
+	return i.Placeholder && !i.RemoteOnly && !i.Deleted && info.Mode().IsRegular() && info.Size() == 0 && device(info) == r.rootDev && inodeOf(info) == i.Inode
 }
 func (r *Replica) placeholderAt(i IndexEntry, local string) bool {
 	info, e := r.root.Lstat(local)
@@ -120,8 +125,7 @@ func (r *Replica) inspectPlaceholder(p, local string, info os.FileInfo) (LocalFi
 		if r.placeholderSources == nil && r.scanBounds != nil {
 			r.placeholderSourcesNow()
 		}
-		id := placeholderID{device(info), inodeOf(info)}
-		if i, ok := r.placeholderSources[id]; ok {
+		if i, ok := r.placeholderSources[inodeOf(info)]; ok {
 			r.placeholderMoved[p] = i
 			v.Hash = i.hashString()
 			v.Size = i.Size
@@ -248,8 +252,7 @@ func (r *Replica) publishPlaceholder(ctx context.Context, i IndexEntry, local st
 	if e = r.save(IndexEntry{Path: i.Path, Local: local, Hash: i.Hash, Version: i.Version, Mode: r.localMode(local, false), Size: i.Size}); e != nil {
 		return e
 	}
-	delete(r.retryRows, row.PathID)
-	delete(r.retryAt, row.PathID)
+	r.dropRetry(row.PathID)
 	delete(r.quarantine, row.PathID)
 	_, e = r.db.Exec("DELETE FROM pending WHERE id=?", row.PathID)
 	return e

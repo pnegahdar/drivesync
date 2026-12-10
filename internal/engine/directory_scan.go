@@ -25,7 +25,7 @@ type verifiedDir struct {
 	info  os.FileInfo
 }
 
-func (d *verifiedDir) id() placeholderID { return placeholderID{device(d.info), inodeOf(d.info)} }
+func (d *verifiedDir) id() fileID { return fileID{device(d.info), inodeOf(d.info)} }
 
 func (d *verifiedDir) Close() {
 	if d == nil {
@@ -186,7 +186,7 @@ func (r *Replica) openVerifiedDir(local string, create bool, visit func(string, 
 // be the directory recorded earlier. Work done through an older handle is
 // acknowledged only after this passes, so a parent that was renamed away or
 // exchanged for a symlink cannot publish into an untracked tree.
-func (r *Replica) verifiedDirID(local string, want placeholderID) (*verifiedDir, error) {
+func (r *Replica) verifiedDirID(local string, want fileID) (*verifiedDir, error) {
 	d, e := r.openVerifiedDir(local, false, nil)
 	if e != nil {
 		return nil, e
@@ -205,14 +205,14 @@ func (r *Replica) verifiedDirID(local string, want placeholderID) (*verifiedDir,
 // snapshot; whoever acknowledges work done through it re-verifies first.
 type dirCache struct {
 	r       *Replica
-	ids     map[string]placeholderID
+	ids     map[string]fileID
 	handles map[string]*verifiedDir
 }
 
 const dirCacheLimit = 64
 
 func (r *Replica) newDirCache() *dirCache {
-	return &dirCache{r: r, ids: map[string]placeholderID{}, handles: map[string]*verifiedDir{}}
+	return &dirCache{r: r, ids: map[string]fileID{}, handles: map[string]*verifiedDir{}}
 }
 
 // dir returns the cached handle for dir, opening it (and with create, making
@@ -257,7 +257,7 @@ func (c *dirCache) closeHandles() {
 // Close releases every handle and forgets identities.
 func (c *dirCache) Close() {
 	c.closeHandles()
-	c.ids = map[string]placeholderID{}
+	c.ids = map[string]fileID{}
 }
 
 // physicalPlaceholder reports whether an index entry should have an empty
@@ -269,7 +269,7 @@ func physicalPlaceholder(i IndexEntry) bool { return i.Placeholder && !i.Deleted
 // Lstat: it may sit in a subtree the walk skipped, and a case- or
 // normalization-insensitive volume can resolve a differently spelled name.
 func (r *Replica) placeholderSourcesFrom(seen map[string]bool) {
-	r.placeholderSources = map[placeholderID]IndexEntry{}
+	r.placeholderSources = map[uint64]IndexEntry{}
 	for _, i := range r.index {
 		if !physicalPlaceholder(i) {
 			continue
@@ -278,7 +278,7 @@ func (r *Replica) placeholderSourcesFrom(seen map[string]bool) {
 			continue
 		}
 		if _, e := r.root.Lstat(i.Local); errors.Is(e, os.ErrNotExist) {
-			r.placeholderSources[placeholderID{i.Dev, i.Inode}] = i
+			r.placeholderSources[i.Inode] = i
 		}
 	}
 }
@@ -431,13 +431,13 @@ func (r *Replica) scanTree(patterns []string, prior, next map[string]scanHash, o
 // local path is gone. A walk computes it lazily, only when an untracked empty
 // 0000 file needs it, and otherwise derives it from the listings it made.
 func (r *Replica) placeholderSourcesNow() {
-	r.placeholderSources = map[placeholderID]IndexEntry{}
+	r.placeholderSources = map[uint64]IndexEntry{}
 	for _, i := range r.index {
 		if !physicalPlaceholder(i) {
 			continue
 		}
 		if _, e := r.root.Lstat(i.Local); errors.Is(e, os.ErrNotExist) {
-			r.placeholderSources[placeholderID{i.Dev, i.Inode}] = i
+			r.placeholderSources[i.Inode] = i
 		}
 	}
 }

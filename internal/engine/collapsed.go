@@ -371,14 +371,14 @@ func (r *Replica) fetchTargetUnchanged(i IndexEntry, local string) bool {
 // descendants at the new location before ordinary same-hash rename detection.
 // Missing contents can then never become delete-only changes for that move.
 func (r *Replica) prepareCollapsedMoves(local map[string]LocalFile) {
-	sources := map[placeholderID]IndexEntry{}
+	sources := map[uint64]IndexEntry{}
 	for p := range r.collapsed {
 		i, ok := r.index[p]
 		if !ok || i.Deleted || i.RemoteOnly || i.Inode == 0 {
 			continue
 		}
 		if _, e := r.root.Lstat(i.Local); errors.Is(e, os.ErrNotExist) {
-			sources[placeholderID{i.Dev, i.Inode}] = i
+			sources[i.Inode] = i
 		}
 	}
 	if len(sources) == 0 {
@@ -395,7 +395,7 @@ func (r *Replica) prepareCollapsedMoves(local map[string]LocalFile) {
 		if e != nil || !info.IsDir() {
 			continue
 		}
-		old, ok := sources[placeholderID{device(info), inodeOf(info)}]
+		old, ok := sources[inodeOf(info)]
 		if !ok {
 			continue
 		}

@@ -31,12 +31,12 @@ type pullIndexBatch struct {
 	prior     map[string]*IndexEntry
 	dirs      *dirCache
 	written   map[string]bool
-	durable   map[string]placeholderID
+	durable   map[string]fileID
 	err       error
 }
 
 func newPullIndexBatch(r *Replica, ctx context.Context) *pullIndexBatch {
-	b := &pullIndexBatch{replica: r, ctx: ctx, dirs: r.newDirCache(), durable: map[string]placeholderID{}}
+	b := &pullIndexBatch{replica: r, ctx: ctx, dirs: r.newDirCache(), durable: map[string]fileID{}}
 	b.clear()
 	return b
 }
@@ -48,7 +48,7 @@ func (b *pullIndexBatch) mark(dir string, info os.FileInfo, created bool) {
 	if created {
 		b.written[path.Dir(dir)] = true
 	}
-	if b.durable[dir] != (placeholderID{device(info), inodeOf(info)}) {
+	if b.durable[dir] != (fileID{device(info), inodeOf(info)}) {
 		b.written[dir] = true
 	}
 }

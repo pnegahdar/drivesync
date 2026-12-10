@@ -84,6 +84,10 @@ type pendingRow struct {
 	Row     Row
 	Kind    string
 	RetryAt time.Time
+	// Failures and Reason describe a retry row: the passes it failed in a row
+	// and the last error.
+	Failures int    `json:",omitempty"`
+	Reason   string `json:",omitempty"`
 }
 type Replica struct {
 	collapsed          map[string]bool
@@ -95,7 +99,7 @@ type Replica struct {
 	stagingChanged     chan struct{}
 	stagingFiles       int
 	stagingBytes       int64
-	placeholderSources map[placeholderID]IndexEntry
+	placeholderSources map[uint64]IndexEntry // tracked placeholders whose path is gone, by inode
 	placeholderMoved   map[string]IndexEntry
 	urlMu              sync.Mutex
 	urls               map[string]blobURL
@@ -107,6 +111,7 @@ type Replica struct {
 	allowMassDelete    bool
 	tombstones         map[string]uint64
 	retryAt            map[string]time.Time
+	retryNotes         map[string]retryNote
 
 	client            Client
 	folder            string
@@ -115,6 +120,7 @@ type Replica struct {
 	dir               string
 	opts              Options
 	root              *os.Root
+	rootDev           uint64 // root's st_dev while root stays open; see holdRoot
 	db                *sql.DB
 	lock              *os.File
 	rootLock          *os.File
@@ -284,7 +290,8 @@ func Attach(ctx context.Context, c Client, id string, k FolderKey, dir string, o
 		}
 	}
 	rctx, cancel := context.WithCancel(context.Background())
-	r := &Replica{missingDeferred: map[string]uint64{}, tombstones: map[string]uint64{}, retryAt: map[string]time.Time{}, session: session, quarantine: map[string]Row{}, ignoredRows: map[string]Row{}, retryRows: map[string]Row{}, blockedLocal: map[string]bool{}, client: c, folder: id, key: k, dir: dir, opts: o, root: root, db: db, lock: lock, index: map[string]IndexEntry{}, byID: map[[32]byte]string{}, byLocal: map[string]string{}, byFold: map[string]string{}, rejected: map[string]Rejection{}, ctx: rctx, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1), fullInterval: fullCheckInterval, now: time.Now, after: time.After}
+	r := &Replica{missingDeferred: map[string]uint64{}, tombstones: map[string]uint64{}, retryAt: map[string]time.Time{}, retryNotes: map[string]retryNote{}, session: session, quarantine: map[string]Row{}, ignoredRows: map[string]Row{}, retryRows: map[string]Row{}, blockedLocal: map[string]bool{}, client: c, folder: id, key: k, dir: dir, opts: o, root: root, db: db, lock: lock, index: map[string]IndexEntry{}, byID: map[[32]byte]string{}, byLocal: map[string]string{}, byFold: map[string]string{}, rejected: map[string]Rejection{}, ctx: rctx, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1), fullInterval: fullCheckInterval, now: time.Now, after: time.After}
+	r.holdRoot(root)
 	r.downloadSlots = make(chan struct{}, o.Downloads)
 	r.stagingChanged = make(chan struct{})
 	if _, me := os.Lstat(filepath.Join(dir, rootMarker)); errors.Is(me, os.ErrNotExist) {
@@ -378,6 +385,9 @@ func Attach(ctx context.Context, c Client, id string, k FolderKey, dir string, o
 		case "retry":
 			r.retryRows[pid] = saved.Row
 			r.retryAt[pid] = saved.RetryAt
+			if saved.Failures > 0 {
+				r.retryNotes[pid] = retryNote{Version: saved.Row.Version, Failures: saved.Failures, Reason: saved.Reason}
+			}
 		case "quarantine":
 			r.quarantine[pid] = saved.Row
 		default:
@@ -493,6 +503,7 @@ func (r *Replica) RetryRejected() {
 		}
 	}
 	r.retryAt = map[string]time.Time{}
+	r.retryNotes = map[string]retryNote{}
 	for pid, row := range r.quarantine {
 		r.retryRows[pid] = row
 		delete(r.quarantine, pid)
@@ -858,8 +869,9 @@ func (r *Replica) syncPass(ctx context.Context, background bool) error {
 		r.addError(e)
 	}
 	if e == nil {
+		waiting := r.waitingErrors()
 		r.mu.Lock()
-		r.status.Errors = nil
+		r.status.Errors = waiting
 		r.status.LastSync = time.Now()
 		r.mu.Unlock()
 	}
@@ -1465,7 +1477,7 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 		}
 	}
 	for pid, row := range r.retryRows {
-		if r.now().Before(r.retryAt[pid]) || len(row.Metadata) == 0 {
+		if r.now().Before(r.retryAt[pid]) || !pullRetries(row) {
 			continue
 		}
 		delta.Rows = append(delta.Rows, row)
@@ -1586,6 +1598,7 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 		}
 	}
 	pending := append([]Row(nil), delta.Rows...)
+	applied := false
 	defer func() { cleanupDownloads(r.prefetched); r.prefetched = nil }()
 	windowRemaining := 0
 	for len(pending) > 0 {
@@ -1619,8 +1632,7 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 		// A batch is drained before refilling; each file is removed immediately after apply.
 
 		if moved[row.PathID] {
-			delete(r.retryRows, row.PathID)
-			delete(r.retryAt, row.PathID)
+			r.dropRetry(row.PathID)
 			continue
 		}
 		if prior, ok := r.retryRows[row.PathID]; ok && prior.Version == row.Version && r.now().Before(r.retryAt[row.PathID]) {
@@ -1639,18 +1651,19 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 			staged.cleanup()
 			delete(r.prefetched, row.BlobID)
 		}
-		if e != nil {
-			if errors.Is(e, errDirectoryPending) {
-				r.retryRows[row.PathID] = row
-				continue
-			}
+		if e == nil {
+			delete(r.retryNotes, row.PathID)
+			applied = true
+		} else {
 			if errors.Is(e, ErrIntegrity) {
+				delete(r.retryNotes, row.PathID)
 				r.quarantine[row.PathID] = row
 			} else {
-				r.retryRows[row.PathID] = row
-				if isTransferError(e) || errors.Is(e, errAfterDownload) {
-					r.retryAt[row.PathID] = r.now().Add(r.opts.RetryInterval)
-				}
+				r.retryLater(row, e)
+			}
+			// A directory waits for its children's own rows; its note says so.
+			if errors.Is(e, errDirectoryPending) {
+				continue
 			}
 			r.addError(fmt.Errorf("remote %s: %w", row.PathID, e))
 			if firstError == nil {
@@ -1658,6 +1671,9 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 			}
 			continue
 		}
+	}
+	if applied {
+		r.retryDependents()
 	}
 	if e = r.refreshGuides(); e != nil {
 		return fmt.Errorf("%w: %w", errPullIndex, e)
@@ -1681,7 +1697,11 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 		}
 		for kind, set := range map[string]map[string]Row{"quarantine": r.quarantine, "ignored": r.ignoredRows, "retry": r.retryRows} {
 			if row, ok := set[pid]; ok {
-				b, me := json.Marshal(pendingRow{Row: row, Kind: kind, RetryAt: r.retryAt[pid]})
+				saved := pendingRow{Row: row, Kind: kind, RetryAt: r.retryAt[pid]}
+				if n, ok := r.retryNotes[pid]; ok && kind == "retry" && n.Version == row.Version {
+					saved.Failures, saved.Reason = n.Failures, n.Reason
+				}
+				b, me := json.Marshal(saved)
 				if me != nil {
 					return me
 				}
@@ -1862,6 +1882,10 @@ var errAfterDownload = errors.New("local failure after download")
 // A directory tombstone waits while tracked children are still live.
 var errDirectoryPending = errors.New("directory delete waits for tracked children")
 
+// errMissingDeferred holds a row for one pass while a tracked file's missing
+// local copy may be a move the next scan pairs up. It is a planned wait.
+var errMissingDeferred = fmt.Errorf("%w: local copy missing; waiting one pass for a move", ErrBusy)
+
 func (r *Replica) apply(ctx context.Context, row Row) (err error) {
 	downloaded := false
 	defer func() {
@@ -1961,12 +1985,19 @@ func (r *Replica) apply(ctx context.Context, row Row) (err error) {
 					return e
 				}
 				if e = r.root.Remove(i.Local); e != nil {
+					// Wait for children whose own rows may still delete them. Past
+					// directoryWaits failing passes, children that are live and not
+					// waiting on a remote delete keep the directory, untracked.
+					settled := r.retryNotes[row.PathID].Failures >= directoryWaits
 					for child, entry := range r.index {
 						if child != p && strings.HasPrefix(entry.Local, i.Local+"/") && !entry.Deleted {
-							return errDirectoryPending
+							pid, _ := PathID(r.key, r.folder, child)
+							if pending, ok := r.retryRows[pid]; !settled || ok && pending.Deleted {
+								return errDirectoryPending
+							}
 						}
 					}
-					// User-ignored contents survive. The directory becomes untracked.
+					// User-ignored or still-live contents survive. The directory becomes untracked.
 					i.Deleted = true
 					i.Hash = [32]byte{}
 					i.Version = row.Version
@@ -2042,10 +2073,10 @@ func (r *Replica) apply(ctx context.Context, row Row) (err error) {
 		generation, seen := r.missingDeferred[row.PathID]
 		if !seen {
 			r.missingDeferred[row.PathID] = r.generation
-			return ErrBusy
+			return errMissingDeferred
 		}
 		if generation == r.generation {
-			return ErrBusy
+			return errMissingDeferred
 		}
 	}
 	delete(r.missingDeferred, row.PathID)
