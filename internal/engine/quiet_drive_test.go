@@ -210,17 +210,18 @@ func TestQuietDriveDoesNotScan(t *testing.T) {
 	}
 }
 
-func TestWatchedChangeScansOnce(t *testing.T) {
+func TestWatchedChangeReadsItsFolder(t *testing.T) {
 	client, f, k, dir := quietTree(t)
 	r := attachClocked(t, client(owner), f, k, dir)
 	r.settle()
 	scans := r.scans.Load()
 	writeTreeFile(t, filepath.Join(dir, "dir3/sub/new"), "new")
-	// The watcher's event wakes one pass, which uploads the file and is done
-	// with it: the commit's echo from the listener asks nothing of the tree.
+	// The watcher's event wakes one pass, which reads the folder it named,
+	// uploads the file and is done with it: the commit's echo from the
+	// listener asks nothing of the tree.
 	w := r.settle()
-	if got := r.scans.Load() - scans; got < 1 || got > 2 {
-		t.Fatalf("one new file cost %d scans", got)
+	if got := r.scans.Load() - scans; got != 0 {
+		t.Fatalf("one new file cost %d whole scans", got)
 	}
 	if i, ok := r.index["dir3/sub/new"]; !ok || i.Deleted || i.Version == 0 {
 		t.Fatalf("not uploaded: %+v", r.Status())
@@ -235,22 +236,22 @@ func TestWatchedChangeScansOnce(t *testing.T) {
 	}
 }
 
-func TestRemoteChangeScansOnlyItsEcho(t *testing.T) {
+func TestRemoteChangeReadsOnlyItsEcho(t *testing.T) {
 	client, f, k, dir := quietTree(t)
 	r := attachClocked(t, client(owner), f, k, dir)
 	w := r.settle()
 	scans := r.scans.Load()
 	putRemote(t, client(owner), f, k, "dir1/remote", 0, []byte("remote"), 0600)
 	// The poll returns the new version; the pass it wakes pulls without
-	// scanning, and the download's own watcher event scans once.
+	// scanning, and the download's own watcher event reads its folder.
 	r.pass(w, 0)
 	r.settle()
 	b, e := os.ReadFile(filepath.Join(dir, "dir1/remote"))
 	if e != nil || string(b) != "remote" {
 		t.Fatalf("not pulled: %q %v", b, e)
 	}
-	if got := r.scans.Load() - scans; got > 1 {
-		t.Fatalf("one remote change cost %d scans", got)
+	if got := r.scans.Load() - scans; got != 0 {
+		t.Fatalf("one remote change cost %d whole scans", got)
 	}
 }
 
@@ -449,13 +450,13 @@ func TestQuarantinedMoveDoesNotScan(t *testing.T) {
 	row := r.contentRow(i)
 	r.quarantine[row.PathID] = row
 	r.syncMu.Unlock()
-	scans := r.scans.Load()
+	visited := r.visited.Load()
 	if e := os.Rename(filepath.Join(dir, "file"), filepath.Join(dir, "moved")); e != nil {
 		t.Fatal(e)
 	}
-	// The watcher reports the move, and the pass it brings walks the tree.
+	// The watcher reports the move, and the pass it brings reads its folder.
 	w := r.nextWait()
-	if r.scans.Load() == scans {
+	if r.visited.Load() == visited {
 		t.Fatal("the move wasn't scanned")
 	}
 	w = r.settleFrom(w)

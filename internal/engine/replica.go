@@ -154,6 +154,8 @@ type Replica struct {
 	blockedLocal      map[string]bool
 	scanBounds        *dirBounds
 	scanHashes        map[string]scanHash
+	lastScanned       *scanMemo       // the last scan's result, under syncMu
+	touched           map[string]bool // folded local folders whose tracked entries changed since the last scan, under syncMu
 	rejected          map[string]Rejection
 	pendingUploads    map[string]pendingUpload // claimed direct uploads to retry, by path
 	ctx               context.Context
@@ -175,7 +177,8 @@ type Replica struct {
 	localSettled      bool      // the last scan found nothing to do locally, under syncMu
 	scanTransient     bool      // the last scan left something only another scan retries (a transient skip, a failed move), under syncMu
 	scans             atomic.Int64
-	watcherClose      func() // guarded by mu
+	visited           atomic.Int64 // entries scans looked at, for tests
+	watcherClose      func()       // guarded by mu
 	closed            sync.Once
 }
 
@@ -654,8 +657,36 @@ func (r *Replica) remotePath(local string) string {
 	return local
 }
 
-func (r *Replica) ScanLocal() (map[string]LocalFile, error) {
-	r.scans.Add(1)
+func (r *Replica) ScanLocal() (map[string]LocalFile, error) { return r.scanLocal(nil) }
+
+// scanLocal scans the tree. With dirty, the folded local paths of the folders
+// whose entries changed since the last scan, it reads only those and carries
+// the rest over from the last scan, unless that scan's result doesn't fit.
+func (r *Replica) scanLocal(dirty map[string]bool) (map[string]LocalFile, error) {
+	patterns := r.patterns()
+	var scope *scanScope
+	if memo := r.lastScanned; dirty != nil && memo != nil && slices.Equal(memo.rules, patterns) {
+		// What the replica itself wrote since, a download just now
+		// included, may not have reached its watcher yet.
+		for d := range r.touched {
+			if _, named := dirty[d]; !named {
+				dirty[d] = false
+			}
+		}
+		scope = newScanScope(dirty, memo)
+	}
+	r.lastScanned, r.touched = nil, nil
+	out, e := r.scanWith(patterns, scope)
+	if errors.Is(e, errScopeStale) {
+		out, e = r.scanWith(patterns, nil)
+	}
+	return out, e
+}
+
+func (r *Replica) scanWith(patterns []string, scope *scanScope) (map[string]LocalFile, error) {
+	if scope == nil {
+		r.scans.Add(1)
+	}
 	r.scanTransient = false
 	out := map[string]LocalFile{}
 	r.scanPlaceholders()
@@ -672,12 +703,6 @@ func (r *Replica) ScanLocal() (map[string]LocalFile, error) {
 	prior := r.scanHashes
 	r.mu.Unlock()
 	next := make(map[string]scanHash, len(prior))
-	defer func() {
-		r.mu.Lock()
-		r.scanHashes = next
-		r.mu.Unlock()
-	}()
-	patterns := r.patterns()
 	skipped := []string{}
 	for _, rule := range patterns {
 		raw := strings.TrimSpace(rule)
@@ -687,10 +712,23 @@ func (r *Replica) ScanLocal() (map[string]LocalFile, error) {
 		}
 	}
 	// Directory handles bound every entry to one single-component stat.
-	skipped, e = r.scanTree(patterns, prior, next, out, skipped)
+	s, e := r.scanTree(patterns, prior, next, out, scope)
+	if errors.Is(e, errScopeStale) {
+		return nil, e
+	}
+	for _, n := range s.notes {
+		skipped = append(skipped, n.text)
+	}
 	r.mu.Lock()
+	r.scanHashes = next
 	r.status.Skipped = skipped
+	watching := r.local.watching
 	r.mu.Unlock()
+	// Only a watcher that vouches for the tree names the folders a later
+	// scan reads; without one, every scan walks the tree.
+	if e == nil && watching {
+		r.lastScanned = s.memo(patterns)
+	}
 	return out, e
 }
 
@@ -842,15 +880,19 @@ func (r *Replica) syncPass(ctx context.Context, background bool) error {
 		return e
 	}
 	started, required := r.wallNow(), r.takeFull()
-	work, events := r.localDue()
+	work, dirty := r.localDue()
 	if !background {
-		work = localWalk
+		work, dirty = localWalk, nil
 	}
-	checked, e := r.sync(ctx, background, required, work)
+	checked, e := r.sync(ctx, background, required, work, dirty)
 	r.lastPass = started
 	switch {
 	case work == localWalk:
-		r.noteScan(started, events, r.localSettled)
+		r.noteScan(started, r.localSettled)
+	case work == localDirs && !r.localSettled:
+		// The folders it took are this pass's; one that didn't finish with
+		// them leaves the tree to a scan, as a whole walk would.
+		r.requireScan()
 	case work == localRetry && !r.localSettled:
 		// The retries' times are behind lastPass now, so only a scan finds
 		// what this pass failed to land or park again. A pass that stopped
@@ -886,7 +928,8 @@ func (r *Replica) syncPass(ctx context.Context, background bool) error {
 // sync reports whether it checked the folder and its changes with the authority.
 // work says what to do with the tree. localSettled reports whether a whole
 // scan found nothing to do.
-func (r *Replica) sync(ctx context.Context, background, required bool, work localWork) (checked bool, err error) {
+// dirty, with work localDirs, is the folders the watcher named.
+func (r *Replica) sync(ctx context.Context, background, required bool, work localWork, dirty map[string]bool) (checked bool, err error) {
 	r.localSettled = false
 	if e := r.validRoot(); e != nil {
 		if r.reopenSameRoot() != nil {
@@ -960,7 +1003,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 	} else {
 		record(r.prepareRemoteOnly(ctx))
 		record(r.hydrateRequested(ctx))
-		if local, e = r.ScanLocal(); e != nil {
+		if local, e = r.scanLocal(dirty); e != nil {
 			return checked, e
 		}
 		r.includeRemoteOnly(local)
@@ -1000,10 +1043,16 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 		presentLocal[v.Local] = true
 	}
 	for old, i := range r.index {
-		oldPID, _ := PathID(r.key, r.folder, old)
-		_, remotePending := r.retryRows[oldPID]
-		if partial || deleteErr != nil || i.Deleted || i.Awaiting || remotePending || r.localBlocked(old) || presentLocal[i.Local] || r.ignore(i.Local, i.Directory, r.patterns()) {
+		if partial || deleteErr != nil || i.Deleted || i.Awaiting || presentLocal[i.Local] || r.localBlocked(old) || r.ignore(i.Local, i.Directory, r.patterns()) {
 			continue
+		}
+		// Only an entry that's gone, with remote retries waiting, pays for
+		// its path ID.
+		if len(r.retryRows) > 0 {
+			oldPID, _ := PathID(r.key, r.folder, old)
+			if _, remotePending := r.retryRows[oldPID]; remotePending {
+				continue
+			}
 		}
 		hashes[i.hashString()] = append(hashes[i.hashString()], old)
 		folded[foldPath(i.Local)] = append(folded[foldPath(i.Local)], old)
@@ -2539,7 +2588,18 @@ func (r *Replica) unremember(p string) {
 		pid, _ := PathID(r.key, r.folder, p)
 		delete(r.byID, indexHash(pid))
 		delete(r.index, p)
+		r.touch(old.Local)
 	}
+}
+
+// touch marks local's folder for the next scan: the replica changed what it
+// tracks there, and with it, most likely, the file, before its watcher could
+// say so.
+func (r *Replica) touch(local string) {
+	if r.touched == nil {
+		r.touched = map[string]bool{}
+	}
+	r.touched[foldPath(path.Dir(local))] = true
 }
 func (r *Replica) Remember(v IndexEntry) {
 	if old, ok := r.index[v.Path]; ok {
@@ -2550,6 +2610,7 @@ func (r *Replica) Remember(v IndexEntry) {
 	}
 	r.unremember(v.Path)
 	r.index[v.Path] = v
+	r.touch(v.Local)
 	if v.Placeholder && !v.Deleted {
 		r.mu.Lock()
 		r.status.Placeholders++

@@ -88,11 +88,16 @@ Support pure-Go Linux and macOS builds. Security takes priority over convenience
   pricing. Allocations persist until deletion and cleanup.
 - Sync parents of a new directory before acknowledging it. Match ignores under
   NFC and case folding, and revisit skipped rows after a rule change.
-- macOS uses FSEvents through purego. Linux uses inotify. On macOS a quiet
-  tree is scanned only on watcher events (lost events included), after sleep or
-  a reopened root, and hourly as the safety net. Linux trees, and any tree no
-  watcher fully sees, are rescanned every `RescanInterval` (see
-  `watcherVouches`). A kqueue watch per file is not sufficient.
+- macOS uses FSEvents through purego. Linux uses inotify. On macOS a change
+  the watcher names by path reads only that path's folder (and all of a named
+  folder, which may have left the tree and come back changed),
+  carrying the rest of the tree over from the last scan, plus the folders whose
+  index entries the replica itself changed. The whole tree is walked on lost
+  events, a change to the root, ignore rules or markers, after sleep or a
+  reopened root, after a pass that didn't settle, and hourly as the safety net.
+  Linux trees, and any tree no watcher fully sees, are walked every
+  `RescanInterval` (see `watcherVouches`). A kqueue watch per file is not
+  sufficient.
 - A background pass may skip the authority only while a recent poll confirmed
   the replica's version and no local state waits on a pull. When in doubt, ask.
   Ask anyway at start, every five minutes, and after a failed poll, a failed

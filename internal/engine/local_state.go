@@ -40,11 +40,12 @@ type watchedPath struct {
 
 // localState is what the watcher vouches for. Guarded by mu.
 type localState struct {
-	watching bool     // a watcher reports every change under the root
-	events   uint64   // changes it reported
-	settled  bool     // the last scan found nothing to do locally
-	at       uint64   // events when that scan began
-	rules    []string // ignore rules of the last pass, for the watcher's filter
+	watching bool            // a watcher reports every change under the root
+	events   uint64          // changes it reported
+	settled  bool            // the last scan found nothing to do locally
+	whole    bool            // a change no folder names: lost events, the root, ignore rules or markers
+	dirty    map[string]bool // folded local paths of the folders whose entries changed since a scan began; true reads the whole subtree
+	rules    []string        // ignore rules of the last pass, for the watcher's filter
 }
 
 // localWork is what a background pass does with the tree.
@@ -53,6 +54,7 @@ type localWork int
 const (
 	localNone  localWork = iota // the watcher vouches for it: pull only
 	localRetry                  // retry due rejections and placeholder fetches by path
+	localDirs                   // read the folders the watcher named; carry the rest over
 	localWalk                   // walk the whole tree
 )
 
@@ -109,11 +111,35 @@ func (r *Replica) stopWatching() {
 }
 
 // noteLocalChange is the watcher's report that the named paths, or anything
-// under the root when paths is nil, may have changed. Unless every path is one
-// a scan ignores, the next pass scans the tree.
+// under the root when paths is nil, may have changed. Each path a scan would
+// look at marks its folder, and a folder itself, for the next pass to read;
+// the root, the ignore rules and drivesync's markers change what the whole
+// tree holds.
 func (r *Replica) noteLocalChange(paths []watchedPath) {
 	r.mu.Lock()
-	relevant := paths == nil || r.anyScanned(paths, r.local.rules)
+	relevant := false
+	if paths == nil {
+		relevant, r.local.whole = true, true
+	}
+	for _, p := range paths {
+		switch {
+		case wholeTreePath(p.Rel):
+			relevant, r.local.whole = true, true
+		case !r.ignore(p.Rel, p.Dir, r.local.rules):
+			relevant = true
+			if r.local.dirty == nil {
+				r.local.dirty = map[string]bool{}
+			}
+			if parent := foldPath(path.Dir(p.Rel)); !r.local.dirty[parent] {
+				r.local.dirty[parent] = false
+			}
+			// A folder named itself may have come back from outside the
+			// tree with changes the watcher never saw, under its own inode.
+			if p.Dir {
+				r.local.dirty[foldPath(p.Rel)] = true
+			}
+		}
+	}
 	if relevant {
 		r.local.events++
 	}
@@ -127,19 +153,13 @@ func (r *Replica) noteLocalChange(paths []watchedPath) {
 	}
 }
 
-// anyScanned reports whether a scan would look at any of paths. The ignore
-// rules file and drivesync's markers change what a scan sees, so they count
-// though a scan skips them.
-func (r *Replica) anyScanned(paths []watchedPath, rules []string) bool {
-	for _, p := range paths {
-		base := path.Base(p.Rel)
-		for _, name := range []string{".", ".drivesyncignore", rootMarker, stateMarker} {
-			// Case-insensitive volumes report a name as it was typed.
-			if strings.EqualFold(base, name) {
-				return true
-			}
-		}
-		if !r.ignore(p.Rel, p.Dir, rules) {
+// wholeTreePath reports a path whose change can change what a scan sees
+// anywhere: the root, the ignore rules file, or a marker. Case-insensitive
+// volumes report a name as it was typed.
+func wholeTreePath(rel string) bool {
+	base := path.Base(rel)
+	for _, name := range []string{".", ".drivesyncignore", rootMarker, stateMarker} {
+		if strings.EqualFold(base, name) {
 			return true
 		}
 	}
@@ -177,33 +197,61 @@ func (r *Replica) requireScan() {
 // safety-net scan isn't due. The caller holds syncMu.
 func (r *Replica) vouched() bool {
 	r.mu.Lock()
+	dirty := len(r.local.dirty) > 0
+	r.mu.Unlock()
+	return r.trusted() && !dirty
+}
+
+// trusted reports that a watcher sees the whole tree, named every change since
+// a scan found nothing to do, and the safety-net scan isn't due. The caller
+// holds syncMu.
+func (r *Replica) trusted() bool {
+	r.mu.Lock()
 	l := r.local
 	r.mu.Unlock()
-	return l.watching && l.settled && l.events == l.at && r.within(r.lastScan, watchedRescanInterval)
+	return l.watching && l.settled && !l.whole && r.within(r.lastScan, watchedRescanInterval)
 }
 
-// localDue says what a background pass does with the tree, and the watcher's
-// count of changes when it decided. The caller holds syncMu.
-func (r *Replica) localDue() (localWork, uint64) {
+// localDue says what a background pass does with the tree, and takes the
+// folders the watcher named, which that pass reads. The caller holds syncMu.
+func (r *Replica) localDue() (localWork, map[string]bool) {
+	trusted := r.trusted() && !r.adoption && !r.allowMassDelete
 	r.mu.Lock()
-	events := r.local.events
+	dirty := r.local.dirty
 	r.mu.Unlock()
 	switch {
-	case !r.vouched() || r.adoption || r.allowMassDelete:
-		return localWalk, events
+	case !trusted:
+		r.takeDirty(true)
+		return localWalk, nil
+	case len(dirty) > 0:
+		return localDirs, r.takeDirty(false)
 	case r.localRetryDue():
-		return localRetry, events
+		return localRetry, nil
 	}
-	return localNone, events
+	return localNone, nil
 }
 
-// noteScan records a whole-tree scan that began after events changes. A scan
-// that found work or failed leaves the tree unsettled, so the next pass looks
-// again. The caller holds syncMu.
-func (r *Replica) noteScan(started time.Time, events uint64, settled bool) {
+// takeDirty returns the folders the watcher named and starts a new set: what
+// it names from now on is the next pass's. A whole walk takes a change no
+// folder names too.
+func (r *Replica) takeDirty(walk bool) map[string]bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	dirty := r.local.dirty
+	r.local.dirty = nil
+	if walk {
+		r.local.whole = false
+	}
+	return dirty
+}
+
+// noteScan records a whole-tree scan. A scan that found work or failed
+// leaves the tree unsettled, so the next pass looks again. The caller holds
+// syncMu.
+func (r *Replica) noteScan(started time.Time, settled bool) {
 	r.lastScan = started
 	r.mu.Lock()
-	r.local.settled, r.local.at = settled, events
+	r.local.settled = settled
 	r.mu.Unlock()
 }
 

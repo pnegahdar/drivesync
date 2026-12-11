@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"sort"
@@ -295,13 +296,111 @@ type localScan struct {
 	skipped     []string
 	rootDev     uint64
 	seen        map[string]bool
+	// What the scan leaves for the next scan to carry over: the folders it
+	// listed, the paths it blocked and why it skipped them.
+	listed  map[string]bool
+	ids     map[string]fileID // every folder it saw, by local path
+	blocked []string
+	notes   []skipNote
+	// A scan of named folders only: the folders whose entries changed, by
+	// foldPath, with their ancestors, and the folders it saw but carried
+	// over from the last scan unread.
+	scope   *scanScope
+	carried map[string]bool
+}
+
+// scanScope is what a scan of the folders the watcher named reads: those
+// folders, the folders on the way to them, and any folder the last scan
+// didn't list.
+type scanScope struct {
+	dirty     map[string]bool // folders to read; true reads the whole subtree
+	ancestors map[string]bool
+	memo      *scanMemo
+}
+
+// scanMemo is the last scan's result. A watcher that vouches for the tree
+// names every folder whose entries changed since, so a later scan reads only
+// those and carries the rest over.
+type scanMemo struct {
+	out     map[string]LocalFile // by remote path
+	hashes  map[string]scanHash  // by local path
+	dirs    map[string]fileID    // local folders it listed or carried, with the inode it saw
+	blocked []string             // local paths it blocked
+	notes   []skipNote
+	rules   []string
+}
+
+// skipNote is one entry a scan skipped, and why.
+type skipNote struct{ local, text string }
+
+// newScanScope returns the scope of a scan of dirty, folded local folder
+// paths, over the last scan's memo.
+func newScanScope(dirty map[string]bool, memo *scanMemo) *scanScope {
+	ancestors := map[string]bool{".": true}
+	for d := range dirty {
+		for a := path.Dir(d); a != "."; a = path.Dir(a) {
+			if ancestors[a] {
+				break
+			}
+			ancestors[a] = true
+		}
+	}
+	return &scanScope{dirty: dirty, ancestors: ancestors, memo: memo}
+}
+
+// descends reports whether the scan reads folder local, whose inode is id:
+// one the watcher named or on the way to one, one under a folder the watcher
+// named itself, or one the last scan didn't list at that path as that folder.
+// A folder named itself may have left the tree and come back, changed where
+// no watcher saw, so its whole subtree is read; a folder replaced by another
+// of the same name differs by inode.
+func (s *localScan) descends(local string, id fileID) bool {
+	if s.scope == nil {
+		return true
+	}
+	folded := foldPath(local)
+	if _, named := s.scope.dirty[folded]; named || s.scope.ancestors[folded] {
+		return true
+	}
+	for a := path.Dir(folded); a != "."; a = path.Dir(a) {
+		if s.scope.dirty[a] {
+			return true
+		}
+	}
+	seen, ok := s.scope.memo.dirs[local]
+	return !ok || seen != id
+}
+
+// carries reports whether local, from the last scan, lies under a folder this
+// scan saw unchanged and didn't read. Under a folder it listed, local is this
+// scan's to find; under one that's gone, it's gone.
+func (s *localScan) carries(local string) bool {
+	for a := path.Dir(local); ; a = path.Dir(a) {
+		if s.carried[a] {
+			return true
+		}
+		if s.listed[a] || a == "." {
+			return false
+		}
+	}
+}
+
+// block blocks local for this scan and remembers it for the next.
+func (s *localScan) block(local string) {
+	s.r.blockLocal(local)
+	s.blocked = append(s.blocked, local)
+}
+
+// note records an entry the scan skipped.
+func (s *localScan) note(local, text string) {
+	s.notes = append(s.notes, skipNote{local, text})
 }
 
 // skip blocks local for this scan. A transient error leaves the tree
 // unsettled, so the next pass looks again; a lasting one waits for a change.
 func (s *localScan) skip(local string, e error) {
-	s.r.blockLocal(local)
-	s.skipped = append(s.skipped, local+": "+e.Error())
+	s.block(local)
+	s.note(local, local+": "+e.Error())
 	if transientFSError(e) {
 		s.r.scanTransient = true
 	}
@@ -322,8 +421,8 @@ func (s *localScan) add(p string, v LocalFile) {
 	r := s.r
 	if prior, ok := s.out[p]; ok {
 		delete(s.out, p)
-		r.blockLocal(v.Local)
-		r.blockLocal(prior.Local)
+		s.block(v.Local)
+		s.block(prior.Local)
 		r.reject(v.Local, v.Local, v.Hash, fmt.Errorf("ambiguous remote path %s", p), false)
 		r.reject(prior.Local, prior.Local, prior.Hash, fmt.Errorf("ambiguous remote path %s", p), false)
 		return
@@ -349,6 +448,7 @@ func (s *localScan) walk(dir *os.Root, local string) error {
 		s.skip(local, e)
 		return nil
 	}
+	s.listed[local] = true
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	for _, d := range entries {
 		s.seen[pathJoin(local, d.Name())] = true
@@ -363,6 +463,7 @@ func (s *localScan) walk(dir *os.Root, local string) error {
 
 func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 	r := s.r
+	r.visited.Add(1)
 	name := d.Name()
 	info, le := dir.Lstat(name)
 	isDir := d.IsDir()
@@ -372,6 +473,11 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 	if isDir {
 		if le != nil {
 			s.skip(local, le)
+			return nil
+		}
+		// Every ancestor was descended, so none of them is ignored. An
+		// ignored folder isn't opened.
+		if r.ignoreOne(local, true, s.patterns) {
 			return nil
 		}
 		child, e := openChild(dir, name, info)
@@ -385,18 +491,20 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 			return nil
 		}
 		defer child.Close()
-		// Every ancestor was descended, so none of them is ignored.
-		if r.ignoreOne(local, true, s.patterns) {
-			return nil
-		}
 		p := r.remotePath(local)
 		if _, err := NormalizePath(p); err != nil {
-			r.blockLocal(local)
+			s.block(local)
 			r.reject(local, local, r.hashUnportable(local), fmt.Errorf("name is not portable; remove reserved characters/names or shorten components (255 bytes): %w", err), false)
 			return nil
 		}
 		if prior, ok := r.index[p]; !ok || !prior.Deleted || !prior.Directory {
 			s.add(p, LocalFile{Path: p, Local: local, Hash: "directory", Mode: uint32(info.Mode().Perm()), Directory: true})
+		}
+		id := fileID{device(info), inodeOf(info)}
+		s.ids[local] = id
+		if !s.descends(local, id) {
+			s.carried[local] = true
+			return nil
 		}
 		return s.walk(child, local)
 	}
@@ -408,13 +516,13 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 		mode = info.Mode().Type()
 	}
 	if mode&os.ModeSymlink != 0 || !mode.IsRegular() {
-		r.blockLocal(local)
-		s.skipped = append(s.skipped, local+": unsupported entry or symlink")
+		s.block(local)
+		s.note(local, local+": unsupported entry or symlink")
 		return nil
 	}
 	p := r.remotePath(local)
 	if _, err := NormalizePath(p); err != nil {
-		r.blockLocal(local)
+		s.block(local)
 		r.reject(local, local, r.hashUnportable(local), fmt.Errorf("name is not portable; remove reserved characters/names or shorten components (255 bytes): %w", err), false)
 		return nil
 	}
@@ -433,15 +541,84 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 	return nil
 }
 
-// scanTree is ScanLocal's traversal. The caller owns scanBounds, hashes,
-// placeholder state, and status.
-func (r *Replica) scanTree(patterns []string, prior, next map[string]scanHash, out map[string]LocalFile, skipped []string) ([]string, error) {
-	s := &localScan{r: r, patterns: patterns, prior: prior, next: next, out: out, skipped: skipped, rootDev: r.scanBounds.dev, seen: map[string]bool{}}
-	e := s.walk(r.root, ".")
-	if e == nil && r.placeholderSources == nil {
-		r.placeholderSourcesFrom(s.seen)
+// scanTree is ScanLocal's traversal. With a scope, it reads only the folders
+// the scope names and carries the rest of the tree over from the scope's memo;
+// errScopeStale says the memo no longer fits and the caller scans the whole
+// tree. The caller owns scanBounds, placeholder state, and status.
+func (r *Replica) scanTree(patterns []string, prior, next map[string]scanHash, out map[string]LocalFile, scope *scanScope) (*localScan, error) {
+	s := &localScan{r: r, patterns: patterns, prior: prior, next: next, out: out, rootDev: r.scanBounds.dev, seen: map[string]bool{}, listed: map[string]bool{}, ids: map[string]fileID{".": {}}, scope: scope, carried: map[string]bool{}}
+	if e := s.walk(r.root, "."); e != nil {
+		return s, e
 	}
-	return s.skipped, e
+	if scope == nil {
+		if r.placeholderSources == nil {
+			r.placeholderSourcesFrom(s.seen)
+		}
+		return s, nil
+	}
+	// A placeholder's source may lie in a folder this scan didn't list; the
+	// pre-walk rule finds it by path when one is needed.
+	return s, s.carryOver()
+}
+
+// errScopeStale says the last scan's result no longer fits the index: a
+// path it carries maps to another remote path now.
+var errScopeStale = errors.New("the last scan's result is stale")
+
+// carryOver adds what the memo holds under the folders this scan didn't read.
+func (s *localScan) carryOver() error {
+	r, memo := s.r, s.scope.memo
+	for _, local := range memo.blocked {
+		if s.carries(local) {
+			s.block(local)
+		}
+	}
+	for _, n := range memo.notes {
+		if s.carries(n.local) {
+			s.notes = append(s.notes, n)
+		}
+	}
+	for local, h := range memo.hashes {
+		if s.carries(local) {
+			s.next[local] = h
+		}
+	}
+	// Blocks carried over apply to what this scan found as they would in a
+	// whole walk.
+	for p := range s.out {
+		if r.localBlocked(p) {
+			delete(s.out, p)
+		}
+	}
+	for p, v := range memo.out {
+		if !s.carries(v.Local) {
+			continue
+		}
+		if r.remotePath(v.Local) != p {
+			return errScopeStale
+		}
+		s.add(p, v)
+	}
+	return nil
+}
+
+// memo is what the next scan of named folders carries over from this one.
+func (s *localScan) memo(rules []string) *scanMemo {
+	m := &scanMemo{out: maps.Clone(s.out), hashes: s.next, dirs: map[string]fileID{}, blocked: s.blocked, notes: s.notes, rules: rules}
+	for d := range s.listed {
+		m.dirs[d] = s.ids[d]
+	}
+	for d := range s.carried {
+		m.dirs[d] = s.ids[d]
+	}
+	if s.scope != nil {
+		for d, id := range s.scope.memo.dirs {
+			if s.carries(d) {
+				m.dirs[d] = id
+			}
+		}
+	}
+	return m
 }
 
 // placeholderSourcesNow is the pre-walk rule: every tracked placeholder whose

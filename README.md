@@ -171,9 +171,9 @@ Usage is sealed bytes, live entries, and reserved bytes.
 
 macOS and Linux are supported, including `CGO_ENABLED=0`. macOS watches the
 tree with FSEvents through purego. Linux uses inotify. Both debounce for 150 ms.
-On macOS a quiet tree is scanned only when FSEvents reports a change outside
-ignored paths or lost events, after sleep or a reopened root, and hourly as a
-safety net. On Linux, without a watcher, or while local work is left over, the
+On macOS a change FSEvents names reads only the folders it names, and the
+whole tree is walked only on lost events, a change to the root, ignore rules or
+markers, after sleep or a reopened root, and hourly as a safety net. On Linux, without a watcher, or while local work is left over, the
 tree is rescanned every `RescanInterval` (30 s). A pass with nothing to upload contacts the authority
 only when the folder's long poll reports a newer version or anything is in
 doubt, and at least every five minutes. `Sync` always contacts it. kqueue is not
