@@ -70,7 +70,13 @@ func (r *Replica) start() {
 // watch starts a watcher on the root. Without one that vouches for the tree,
 // it is rescanned every RescanInterval.
 func (r *Replica) watch() {
-	closeWatch, kind, e := watchDirectory(r.ctx, r.dir, r.noteLocalChange)
+	// A stream can die as soon as it starts. Publish its initial status
+	// before the failure callback changes it to polling.
+	installed := make(chan struct{})
+	closeWatch, kind, e := watchDirectory(r.ctx, r.dir, r.noteLocalChange, func() {
+		<-installed
+		r.watchFailed()
+	})
 	if e != nil {
 		r.addError(e)
 		kind = "polling"
@@ -80,6 +86,18 @@ func (r *Replica) watch() {
 	r.status.Watcher = kind
 	r.local.watching = watcherVouches && kind != "polling"
 	r.local.settled = false
+	r.mu.Unlock()
+	close(installed)
+}
+
+// A lost batch needs one scan. A dead stream needs that scan and every
+// subsequent poll, even after a scan settles the tree.
+func (r *Replica) watchFailed() {
+	r.mu.Lock()
+	r.local.watching = false
+	r.status.Watcher = "polling"
+	r.local.whole = true
+	r.signalChangeLocked()
 	r.mu.Unlock()
 }
 
@@ -141,12 +159,13 @@ func (r *Replica) noteLocalChange(paths []watchedPath) {
 		}
 	}
 	if relevant {
-		r.local.events++
+		r.signalChangeLocked()
 	}
 	r.mu.Unlock()
-	if !relevant {
-		return
-	}
+}
+
+func (r *Replica) signalChangeLocked() {
+	r.local.events++
 	select {
 	case r.changed <- struct{}{}:
 	default:
@@ -197,52 +216,43 @@ func (r *Replica) requireScan() {
 // safety-net scan isn't due. The caller holds syncMu.
 func (r *Replica) vouched() bool {
 	r.mu.Lock()
-	dirty := len(r.local.dirty) > 0
-	r.mu.Unlock()
-	return r.trusted() && !dirty
+	defer r.mu.Unlock()
+	return r.trustedLocked() && len(r.local.dirty) == 0
 }
 
-// trusted reports that a watcher sees the whole tree, named every change since
-// a scan found nothing to do, and the safety-net scan isn't due. The caller
-// holds syncMu.
-func (r *Replica) trusted() bool {
-	r.mu.Lock()
-	l := r.local
-	r.mu.Unlock()
+// trustedLocked reports that the watcher named every change since a settled
+// scan and the safety-net scan isn't due. The caller holds syncMu and mu.
+func (r *Replica) trustedLocked() bool {
+	l := &r.local
 	return l.watching && l.settled && !l.whole && r.within(r.lastScan, watchedRescanInterval)
 }
 
-// localDue says what a background pass does with the tree, and takes the
-// folders the watcher named, which that pass reads. The caller holds syncMu.
-func (r *Replica) localDue() (localWork, map[string]bool) {
-	trusted := r.trusted() && !r.adoption && !r.allowMassDelete
+// localDue checks coverage and takes the named folders under the same lock.
+// Events from then on belong to the next pass. The caller holds syncMu.
+func (r *Replica) localDue(background bool) (localWork, map[string]bool) {
 	r.mu.Lock()
+	if background {
+		// A timer or startup can beat a queued watcher wake. This pass
+		// takes its changes, so don't let it trigger a second walk.
+		select {
+		case <-r.changed:
+		default:
+		}
+	}
+	trusted := background && r.trustedLocked() && !r.adoption && !r.allowMassDelete
 	dirty := r.local.dirty
+	r.local.dirty = nil
+	r.local.whole = false
 	r.mu.Unlock()
 	switch {
 	case !trusted:
-		r.takeDirty(true)
 		return localWalk, nil
 	case len(dirty) > 0:
-		return localDirs, r.takeDirty(false)
+		return localDirs, dirty
 	case r.localRetryDue():
 		return localRetry, nil
 	}
 	return localNone, nil
-}
-
-// takeDirty returns the folders the watcher named and starts a new set: what
-// it names from now on is the next pass's. A whole walk takes a change no
-// folder names too.
-func (r *Replica) takeDirty(walk bool) map[string]bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	dirty := r.local.dirty
-	r.local.dirty = nil
-	if walk {
-		r.local.whole = false
-	}
-	return dirty
 }
 
 // noteScan records a whole-tree scan. A scan that found work or failed

@@ -14,7 +14,7 @@ import (
 
 // watchDirectory reports every event as a change of unknown paths. Linux
 // trees are still rescanned every RescanInterval: see watcherVouches.
-func watchDirectory(ctx context.Context, dir string, changed func([]watchedPath)) (func(), string, error) {
+func watchDirectory(ctx context.Context, dir string, changed func([]watchedPath), failed func()) (func(), string, error) {
 	w, e := fsnotify.NewWatcher()
 	if e != nil {
 		return nil, "polling", e

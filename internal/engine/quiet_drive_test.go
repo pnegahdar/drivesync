@@ -91,7 +91,7 @@ func flushEvents(t *testing.T, dir string) {
 				}
 			}
 		}
-	})
+	}, func() { t.Error("watcher exited unexpectedly") })
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -494,5 +494,38 @@ func TestRetryDuringOutageDoesNotScan(t *testing.T) {
 	}
 	if rejected := r.Status().Rejected; len(rejected) != 1 || !strings.Contains(rejected[0].Reason, "storage unavailable") {
 		t.Fatalf("rejected: %+v", rejected)
+	}
+}
+
+// An event may already be queued when startup or a timer starts a pass.
+// Once that pass takes the event, its wake would walk an unvouched tree
+// all over again. A change during the pass still needs its own wake.
+func TestBackgroundScanTakesQueuedWake(t *testing.T) {
+	s, _ := testServer(t)
+	c := &watchedClient{Client: s.Client(owner), ops: map[string]int{}, hooks: map[string]func() error{}}
+	f, k := folderFor(t, c, Limits{})
+	r := replicaFor(t, c, f, k, "polling", true)
+	r.watchFailed()
+	if e := r.syncPass(syncCtx, true); e != nil {
+		t.Fatal(e)
+	}
+	select {
+	case <-r.changed:
+		t.Fatal("watcher failure already scanned but still queued another walk")
+	default:
+	}
+	writeLocal(t, r, "first", "a")
+	c.on("commit", func() error {
+		writeLocal(t, r, "second", "b")
+		r.noteLocalChange(nil)
+		return nil
+	})
+	if e := r.syncPass(syncCtx, true); e != nil {
+		t.Fatal(e)
+	}
+	select {
+	case <-r.changed:
+	default:
+		t.Fatal("lost the wake for a change after the scan")
 	}
 }

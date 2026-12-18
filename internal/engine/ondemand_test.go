@@ -624,7 +624,7 @@ func TestPlaceholderChmodWatcher(t *testing.T) {
 		case wake <- struct{}{}:
 		default:
 		}
-	})
+	}, func() { t.Error("watcher exited unexpectedly") })
 	if e != nil {
 		t.Fatal(e)
 	}

@@ -89,17 +89,26 @@ const (
 	fsEventsLost        = 0x01 | 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80 // MustScanSubDirs, UserDropped, KernelDropped, EventIdsWrapped, RootChanged, Mount, Unmount
 	fsEventsHistoryDone = 0x10
 	fsEventsItemIsDir   = 0x20000
+
+	// Only these CFRunLoopRunInMode results leave a usable loop.
+	cfRunLoopTimedOut      = 3
+	cfRunLoopHandledSource = 4
 )
 
 // watchDirectory calls changed with the paths, relative to dir, that an
 // FSEvents callback names, or with nil when the callback can't say: lost or
 // coalesced events (MustScanSubDirs, UserDropped, KernelDropped), the root
-// moved (RootChanged) or a path outside the root.
-func watchDirectory(ctx context.Context, dir string, changed func([]watchedPath)) (func(), string, error) {
+// moved (RootChanged) or a path outside the root. Unlike a dropped batch,
+// a terminal run loop calls failed: no more events will arrive.
+func watchDirectory(ctx context.Context, dir string, changed func([]watchedPath), failed func()) (func(), string, error) {
 	initMacEvents()
 	if macEvents.err != nil {
 		return nil, "polling", macEvents.err
 	}
+	return watchFSEvents(ctx, dir, changed, failed, macEvents.runLoop, macEvents.stopLoop)
+}
+
+func watchFSEvents(ctx context.Context, dir string, changed func([]watchedPath), failed func(), runLoop func(uintptr, float64, bool) int32, stopLoop func(uintptr)) (func(), string, error) {
 	// FSEvents names paths as resolved, such as /private/var for /var.
 	roots := []string{filepath.Clean(dir)}
 	if resolved, e := filepath.EvalSymlinks(dir); e == nil && resolved != roots[0] {
@@ -112,6 +121,10 @@ func watchDirectory(ctx context.Context, dir string, changed func([]watchedPath)
 	ready := make(chan error, 1)
 	done := make(chan struct{})
 	var loop uintptr
+	// The thread owns the borrowed CFRunLoopRef. Either close stops it
+	// while the thread is still pinned, or the thread retires it first.
+	// Both paths join at once before the thread can tear down the stream.
+	var once sync.Once
 	var stopping atomic.Bool
 	go func() {
 		runtime.LockOSThread()
@@ -155,15 +168,29 @@ func watchDirectory(ctx context.Context, dir string, changed func([]watchedPath)
 		defer macEvents.stop(stream)
 		ready <- nil
 		for !stopping.Load() {
-			macEvents.runLoop(mode, 0.25, true)
+			result := runLoop(mode, 0.25, true)
+			if result != cfRunLoopTimedOut && result != cfRunLoopHandledSource {
+				// Finished (no sources) and Stopped can return immediately.
+				break
+			}
 		}
+		once.Do(func() {
+			if ctx.Err() == nil {
+				failed()
+			}
+		})
 	}()
 	if e := <-ready; e != nil {
 		<-done
 		return nil, "polling", e
 	}
-	var once sync.Once
-	closeWatch := func() { once.Do(func() { stopping.Store(true); macEvents.stopLoop(loop); <-done }) }
+	closeWatch := func() {
+		once.Do(func() {
+			stopping.Store(true)
+			stopLoop(loop)
+		})
+		<-done
+	}
 	go func() {
 		select {
 		case <-ctx.Done():

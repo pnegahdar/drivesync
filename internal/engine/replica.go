@@ -894,10 +894,7 @@ func (r *Replica) syncPass(ctx context.Context, background bool) error {
 		return e
 	}
 	started, required := r.wallNow(), r.takeFull()
-	work, dirty := r.localDue()
-	if !background {
-		work, dirty = localWalk, nil
-	}
+	work, dirty := r.localDue(background)
 	checked, e := r.sync(ctx, background, required, work, dirty)
 	r.lastPass = started
 	switch {
