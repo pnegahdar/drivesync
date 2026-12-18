@@ -141,6 +141,10 @@ type Replica struct {
 	baselineBytes     int64
 	adoption          bool
 	index             map[string]IndexEntry
+	awaiting          int
+	remoteOnlyPaths   map[string]bool
+	placeholderPaths  map[string]bool
+	compared          int64 // scan and reconciliation loop visits, under syncMu, for tests
 	byID              map[[32]byte]string
 	byLocal           map[string]string
 	byFold            map[string]string
@@ -657,15 +661,18 @@ func (r *Replica) remotePath(local string) string {
 	return local
 }
 
-func (r *Replica) ScanLocal() (map[string]LocalFile, error) { return r.scanLocal(nil) }
+func (r *Replica) ScanLocal() (map[string]LocalFile, error) {
+	out, _, e := r.scanLocal(nil)
+	return out, e
+}
 
 // scanLocal scans the tree. With dirty, the folded local paths of the folders
 // whose entries changed since the last scan, it reads only those and carries
 // the rest over from the last scan, unless that scan's result doesn't fit.
-func (r *Replica) scanLocal(dirty map[string]bool) (map[string]LocalFile, error) {
+func (r *Replica) scanLocal(dirty map[string]bool) (map[string]LocalFile, scanChanges, error) {
 	patterns := r.patterns()
 	var scope *scanScope
-	if memo := r.lastScanned; dirty != nil && memo != nil && slices.Equal(memo.rules, patterns) {
+	if memo := r.lastScanned; dirty != nil && memo != nil && memo.guide == r.opts.GuideName && slices.Equal(memo.rules, patterns) {
 		// What the replica itself wrote since, a download just now
 		// included, may not have reached its watcher yet.
 		for d := range r.touched {
@@ -676,14 +683,14 @@ func (r *Replica) scanLocal(dirty map[string]bool) (map[string]LocalFile, error)
 		scope = newScanScope(dirty, memo)
 	}
 	r.lastScanned, r.touched = nil, nil
-	out, e := r.scanWith(patterns, scope)
+	out, changes, e := r.scanWith(patterns, scope)
 	if errors.Is(e, errScopeStale) {
-		out, e = r.scanWith(patterns, nil)
+		out, changes, e = r.scanWith(patterns, nil)
 	}
-	return out, e
+	return out, changes, e
 }
 
-func (r *Replica) scanWith(patterns []string, scope *scanScope) (map[string]LocalFile, error) {
+func (r *Replica) scanWith(patterns []string, scope *scanScope) (map[string]LocalFile, scanChanges, error) {
 	if scope == nil {
 		r.scans.Add(1)
 	}
@@ -693,7 +700,7 @@ func (r *Replica) scanWith(patterns []string, scope *scanScope) (map[string]Loca
 	r.blockedLocal = map[string]bool{}
 	rootInfo, e := r.root.Stat(".")
 	if e != nil {
-		return nil, e
+		return nil, scanChanges{}, e
 	}
 	// One root device for this walk. Marker and mount checks run once per
 	// directory; files reuse that result instead of stating the root again.
@@ -702,7 +709,11 @@ func (r *Replica) scanWith(patterns []string, scope *scanScope) (map[string]Loca
 	r.mu.Lock()
 	prior := r.scanHashes
 	r.mu.Unlock()
-	next := make(map[string]scanHash, len(prior))
+	size := len(prior)
+	if scope != nil {
+		size = 0
+	}
+	next := make(map[string]scanHash, size)
 	skipped := []string{}
 	for _, rule := range patterns {
 		raw := strings.TrimSpace(rule)
@@ -714,12 +725,15 @@ func (r *Replica) scanWith(patterns []string, scope *scanScope) (map[string]Loca
 	// Directory handles bound every entry to one single-component stat.
 	s, e := r.scanTree(patterns, prior, next, out, scope)
 	if errors.Is(e, errScopeStale) {
-		return nil, e
+		return nil, scanChanges{}, e
 	}
 	for _, n := range s.notes {
 		skipped = append(skipped, n.text)
 	}
 	r.mu.Lock()
+	if s.changes.paths != nil {
+		next = scope.memo.hashes
+	}
 	r.scanHashes = next
 	r.status.Skipped = skipped
 	watching := r.local.watching
@@ -729,7 +743,7 @@ func (r *Replica) scanWith(patterns []string, scope *scanScope) (map[string]Loca
 	if e == nil && watching {
 		r.lastScanned = s.memo(patterns)
 	}
-	return out, e
+	return out, s.changes, e
 }
 
 // safe walks p one component at a time through directory handles. No
@@ -994,28 +1008,31 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 	// matches renames; the watcher brings a scan for those.
 	partial := work == localRetry
 	var local map[string]LocalFile
+	var changes scanChanges
 	var deleteErr, e error
 	due, hydrated := 0, false
 	if partial {
 		record(r.hydrateRequested(ctx))
 		hydrated = failures == localFailures
 		local, due = r.inspectRejections()
+		changes.paths = map[string]bool{}
 	} else {
 		record(r.prepareRemoteOnly(ctx))
 		record(r.hydrateRequested(ctx))
-		if local, e = r.scanLocal(dirty); e != nil {
+		if local, changes, e = r.scanLocal(dirty); e != nil {
 			return checked, e
 		}
 		r.includeRemoteOnly(local)
 		r.prepareCollapsedMoves(local)
 		r.hydrateMoves(ctx, local)
-		deleteErr = r.deleteSafety(local)
+		deleteErr = r.deleteSafety(local, changes)
 		record(deleteErr)
 	}
 
 	paths := make([]string, 0, len(local))
 	var up int64
 	for p, v := range local {
+		r.compared++
 		if i, ok := r.index[p]; !ok || !sameFile(v, i) {
 			paths = append(paths, p)
 			up += SealedSize(v.Size)
@@ -1040,9 +1057,11 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 	folded := map[string][]string{}
 	presentLocal := map[string]bool{}
 	for _, v := range local {
+		r.compared++
 		presentLocal[v.Local] = true
 	}
-	for old, i := range r.index {
+	for old, i := range changes.entries(r) {
+		r.compared++
 		if partial || deleteErr != nil || i.Deleted || i.Awaiting || presentLocal[i.Local] || r.localBlocked(old) || r.ignore(i.Local, i.Directory, r.patterns()) {
 			continue
 		}
@@ -1411,7 +1430,8 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 	}
 	// Missing tracked files become CAS tombstones. A failed delete restores the winner on pull.
 	deleted := []string{}
-	for p, v := range r.index {
+	for p, v := range changes.entries(r) {
+		r.compared++
 		if _, ok := local[p]; !ok && !partial && !v.Deleted && !v.Awaiting && !heldDeletes[p] && !r.localBlocked(p) && deleteErr == nil {
 			if !r.writable || r.ignore(v.Local, v.Directory, r.patterns()) || r.rejectedSameHash(v.hashString()) {
 				continue
@@ -2587,6 +2607,7 @@ func (r *Replica) unremember(p string) {
 		}
 		pid, _ := PathID(r.key, r.folder, p)
 		delete(r.byID, indexHash(pid))
+		r.trackSpecial(old, false)
 		delete(r.index, p)
 		r.touch(old.Local)
 	}
@@ -2609,6 +2630,7 @@ func (r *Replica) Remember(v IndexEntry) {
 		v.Local = v.Path
 	}
 	r.unremember(v.Path)
+	r.trackSpecial(v, true)
 	r.index[v.Path] = v
 	r.touch(v.Local)
 	if v.Placeholder && !v.Deleted {

@@ -202,10 +202,8 @@ func (r *Replica) remoteOnlyAnchor(i IndexEntry) string {
 func (r *Replica) includeRemoteOnly(local map[string]LocalFile) {
 	present := map[string]bool{".": true}
 	checked := map[string]bool{".": true}
-	for p, i := range r.index {
-		if i.Deleted || !i.RemoteOnly {
-			continue
-		}
+	for p := range r.remoteOnlyPaths {
+		i := r.index[p]
 		anchor := r.remoteOnlyAnchor(i)
 		if !checked[anchor] {
 			info, e := r.root.Lstat(anchor)
@@ -233,14 +231,7 @@ func (r *Replica) remoteOnlyContainerPresent(i IndexEntry, cached map[string]boo
 // Preserve an unseen local write before scans can use the remote version as its
 // base. This is also used on a mode switch, before all remote-only files hydrate.
 func (r *Replica) prepareRemoteOnly(ctx context.Context) error {
-	hasRemote := false
-	for _, i := range r.index {
-		if i.RemoteOnly && !i.Deleted {
-			hasRemote = true
-			break
-		}
-	}
-	if !hasRemote {
+	if len(r.remoteOnlyPaths) == 0 {
 		return nil
 	}
 	// A walk visits only materialized paths, avoiding one Lstat per remote row.

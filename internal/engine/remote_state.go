@@ -86,10 +86,5 @@ func (r *Replica) current() bool {
 			return false
 		}
 	}
-	for _, v := range r.index {
-		if v.Awaiting {
-			return false
-		}
-	}
-	return true
+	return r.awaiting == 0
 }

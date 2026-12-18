@@ -62,10 +62,7 @@ func (r *Replica) refreshGuides() error {
 		return nil
 	}
 	remaining := map[string]bool{}
-	for p, i := range r.index {
-		if i.Deleted || !i.RemoteOnly {
-			continue
-		}
+	for p := range r.remoteOnlyPaths {
 		for parent := path.Dir(p); ; parent = path.Dir(parent) {
 			remaining[parent] = true
 			if parent == "." {
@@ -135,8 +132,9 @@ func (r *Replica) refreshGuides() error {
 	// Aggregate each unfetched file into its ancestor summaries in one pass.
 	totals := map[string]guideTotal{}
 	children := map[string]map[string]bool{}
-	for p, i := range r.index {
-		if i.Deleted || !i.Placeholder || (i.Directory && !i.RemoteOnly) {
+	for p := range r.placeholderPaths {
+		i := r.index[p]
+		if i.Directory && !i.RemoteOnly {
 			continue
 		}
 		files := int64(1)

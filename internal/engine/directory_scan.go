@@ -272,7 +272,8 @@ func physicalPlaceholder(i IndexEntry) bool { return i.Placeholder && !i.Deleted
 // normalization-insensitive volume can resolve a differently spelled name.
 func (r *Replica) placeholderSourcesFrom(seen map[string]bool) {
 	r.placeholderSources = map[uint64]IndexEntry{}
-	for _, i := range r.index {
+	for p := range r.placeholderPaths {
+		i := r.index[p]
 		if !physicalPlaceholder(i) {
 			continue
 		}
@@ -283,6 +284,14 @@ func (r *Replica) placeholderSourcesFrom(seen map[string]bool) {
 			r.placeholderSources[i.Inode] = i
 		}
 	}
+}
+
+// A changed listing time is positive evidence that a folder changed,
+// e.g. the other end of a move when only one event has arrived. A matching
+// time never overrides a watcher event.
+type dirStamp struct {
+	id       fileID
+	modified int64
 }
 
 // localScan is one ScanLocal traversal through verified directory handles.
@@ -299,7 +308,7 @@ type localScan struct {
 	// What the scan leaves for the next scan to carry over: the folders it
 	// listed, the paths it blocked and why it skipped them.
 	listed  map[string]bool
-	ids     map[string]fileID // every folder it saw, by local path
+	ids     map[string]dirStamp // every folder it saw, by local path
 	blocked []string
 	notes   []skipNote
 	// A scan of named folders only: the folders whose entries changed, by
@@ -307,6 +316,7 @@ type localScan struct {
 	// over from the last scan unread.
 	scope   *scanScope
 	carried map[string]bool
+	changes scanChanges
 }
 
 // scanScope is what a scan of the folders the watcher named reads: those
@@ -322,9 +332,17 @@ type scanScope struct {
 // names every folder whose entries changed since, so a later scan reads only
 // those and carries the rest over.
 type scanMemo struct {
+	listings map[string]*scanListing
+	pending  map[string]bool
+	files    int
+	bytes    int64
+	guide    string
+	blocks   map[string]bool
+	remapped bool
+
 	out     map[string]LocalFile // by remote path
 	hashes  map[string]scanHash  // by local path
-	dirs    map[string]fileID    // local folders it listed or carried, with the inode it saw
+	dirs    map[string]dirStamp  // local folders it listed or carried, with the inode it saw
 	blocked []string             // local paths it blocked
 	notes   []skipNote
 	rules   []string
@@ -354,7 +372,7 @@ func newScanScope(dirty map[string]bool, memo *scanMemo) *scanScope {
 // A folder named itself may have left the tree and come back, changed where
 // no watcher saw, so its whole subtree is read; a folder replaced by another
 // of the same name differs by inode.
-func (s *localScan) descends(local string, id fileID) bool {
+func (s *localScan) descends(local string, id dirStamp) bool {
 	if s.scope == nil {
 		return true
 	}
@@ -500,7 +518,7 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 		if prior, ok := r.index[p]; !ok || !prior.Deleted || !prior.Directory {
 			s.add(p, LocalFile{Path: p, Local: local, Hash: "directory", Mode: uint32(info.Mode().Perm()), Directory: true})
 		}
-		id := fileID{device(info), inodeOf(info)}
+		id := dirStamp{fileID{device(info), inodeOf(info)}, info.ModTime().UnixNano()}
 		s.ids[local] = id
 		if !s.descends(local, id) {
 			s.carried[local] = true
@@ -546,7 +564,7 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 // errScopeStale says the memo no longer fits and the caller scans the whole
 // tree. The caller owns scanBounds, placeholder state, and status.
 func (r *Replica) scanTree(patterns []string, prior, next map[string]scanHash, out map[string]LocalFile, scope *scanScope) (*localScan, error) {
-	s := &localScan{r: r, patterns: patterns, prior: prior, next: next, out: out, rootDev: r.scanBounds.dev, seen: map[string]bool{}, listed: map[string]bool{}, ids: map[string]fileID{".": {}}, scope: scope, carried: map[string]bool{}}
+	s := &localScan{r: r, patterns: patterns, prior: prior, next: next, out: out, rootDev: r.scanBounds.dev, seen: map[string]bool{}, listed: map[string]bool{}, ids: map[string]dirStamp{".": {}}, scope: scope, carried: map[string]bool{}}
 	if e := s.walk(r.root, "."); e != nil {
 		return s, e
 	}
@@ -565,6 +583,25 @@ func (r *Replica) scanTree(patterns []string, prior, next map[string]scanHash, o
 // path it carries maps to another remote path now.
 var errScopeStale = errors.New("the last scan's result is stale")
 
+// Only a new directory can be a collapsed move destination.
+func (s *localScan) mayMoveCollapsed() bool {
+	if len(s.r.collapsed) == 0 {
+		return false
+	}
+	for p, v := range s.out {
+		if i, ok := s.r.index[p]; v.Directory && (!ok || i.Deleted) {
+			return true
+		}
+	}
+	// An earlier destination may still be pending.
+	for p := range s.scope.memo.pending {
+		if v := s.scope.memo.out[p]; v.Directory {
+			return true
+		}
+	}
+	return false
+}
+
 // carryOver adds what the memo holds under the folders this scan didn't read.
 func (s *localScan) carryOver() error {
 	r, memo := s.r, s.scope.memo
@@ -578,11 +615,6 @@ func (s *localScan) carryOver() error {
 			s.notes = append(s.notes, n)
 		}
 	}
-	for local, h := range memo.hashes {
-		if s.carries(local) {
-			s.next[local] = h
-		}
-	}
 	// Blocks carried over apply to what this scan found as they would in a
 	// whole walk.
 	for p := range s.out {
@@ -590,7 +622,31 @@ func (s *localScan) carryOver() error {
 			delete(s.out, p)
 		}
 	}
+	// A changed block can affect an alias in another folder. A changed
+	// directory mapping can change every carried descendant's remote path.
+	// Preserve the original whole in-memory merge in those cases, and when
+	// placeholder moves can synthesize or block paths outside the listings.
+	fast := !memo.remapped && maps.Equal(memo.blocks, r.blockedLocal) && len(r.placeholderMoved) == 0 && !s.mayMoveCollapsed()
+	if fast {
+		for p := range s.out {
+			if old, ok := memo.out[p]; ok && s.carries(old.Local) {
+				fast = false
+				break
+			}
+		}
+	}
+	if fast {
+		s.splice()
+		return nil
+	}
+	for local, h := range memo.hashes {
+		r.compared++
+		if s.carries(local) {
+			s.next[local] = h
+		}
+	}
 	for p, v := range memo.out {
+		r.compared++
 		if !s.carries(v.Local) {
 			continue
 		}
@@ -604,18 +660,26 @@ func (s *localScan) carryOver() error {
 
 // memo is what the next scan of named folders carries over from this one.
 func (s *localScan) memo(rules []string) *scanMemo {
-	m := &scanMemo{out: maps.Clone(s.out), hashes: s.next, dirs: map[string]fileID{}, blocked: s.blocked, notes: s.notes, rules: rules}
-	for d := range s.listed {
-		m.dirs[d] = s.ids[d]
+	if s.changes.paths != nil {
+		return s.scope.memo
 	}
-	for d := range s.carried {
-		m.dirs[d] = s.ids[d]
-	}
+	m := &scanMemo{listings: map[string]*scanListing{}, pending: map[string]bool{}, guide: s.r.opts.GuideName, blocks: maps.Clone(s.r.blockedLocal), out: maps.Clone(s.out), hashes: s.next, dirs: map[string]dirStamp{}, blocked: s.blocked, notes: s.notes, rules: rules}
+	m.addListings(s)
 	if s.scope != nil {
 		for d, id := range s.scope.memo.dirs {
 			if s.carries(d) {
 				m.dirs[d] = id
+				l := m.listing(d)
+				l.dirs = append(l.dirs, d)
 			}
+		}
+	}
+	for p := range m.out {
+		m.classify(s.r, p)
+	}
+	for p, i := range s.r.index {
+		if _, ok := m.out[p]; !ok && !i.Deleted {
+			m.pending[p] = true
 		}
 	}
 	return m
@@ -626,7 +690,8 @@ func (s *localScan) memo(rules []string) *scanMemo {
 // 0000 file needs it, and otherwise derives it from the listings it made.
 func (r *Replica) placeholderSourcesNow() {
 	r.placeholderSources = map[uint64]IndexEntry{}
-	for _, i := range r.index {
+	for p := range r.placeholderPaths {
+		i := r.index[p]
 		if !physicalPlaceholder(i) {
 			continue
 		}

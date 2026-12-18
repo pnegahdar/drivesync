@@ -288,7 +288,8 @@ func (r *Replica) hydrateRequested(ctx context.Context) error {
 	present := map[string]bool{".": true}
 	if !r.opts.OnDemand {
 		dirs := []IndexEntry{}
-		for _, i := range r.index {
+		for p := range r.remoteOnlyPaths {
+			i := r.index[p]
 			if i.RemoteOnly && i.Directory && !i.Deleted && r.remoteOnlyContainerPresent(i, present) {
 				dirs = append(dirs, i)
 			}
@@ -307,7 +308,8 @@ func (r *Replica) hydrateRequested(ctx context.Context) error {
 	dirs := r.newDirCache()
 	defer dirs.Close()
 	ordered := make([]IndexEntry, 0)
-	for _, i := range r.index {
+	for p := range r.placeholderPaths {
+		i := r.index[p]
 		if i.Placeholder && !i.Deleted && (!i.RemoteOnly || !r.opts.OnDemand) {
 			ordered = append(ordered, i)
 		}

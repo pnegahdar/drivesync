@@ -355,17 +355,18 @@ func inodeOf(info os.FileInfo) uint64 {
 	return 0
 }
 
-func (r *Replica) deleteSafety(local map[string]LocalFile) error {
+func (r *Replica) deleteSafety(local map[string]LocalFile, changes scanChanges) error {
 	if e := r.validRoot(); e != nil {
 		return e
 	}
-	tracked, missing, present := 0, 0, 0
-	var presentBytes int64
+	tracked, missing, present := changes.files, 0, changes.files
+	presentBytes := changes.bytes
 	// A rename is still present. Keep each unmatched local size so a move of
 	// the tree is not counted as a byte wipe.
 	moved := map[string][]int64{}
 	patterns := r.patterns()
 	for p, v := range local {
+		r.compared++
 		if v.Directory {
 			continue
 		}
@@ -373,8 +374,18 @@ func (r *Replica) deleteSafety(local map[string]LocalFile) error {
 			moved[v.Hash] = append(moved[v.Hash], v.Size)
 		}
 	}
-	for p, entry := range r.index {
-		if entry.Deleted || entry.Directory || r.localBlocked(p) || r.ignore(entry.Local, entry.Directory, patterns) {
+	for p, entry := range changes.entries(r) {
+		r.compared++
+		if entry.Deleted || entry.Directory || r.localBlocked(p) {
+			continue
+		}
+		// An exact physical scan match passed the same file and ancestor
+		// rules. Virtual files and spelling or kind changes need the full test.
+		var scanned LocalFile
+		if m := r.lastScanned; m != nil {
+			scanned = m.out[p]
+		}
+		if (scanned.Local != entry.Local || scanned.Directory || scanned.Local == "") && r.ignore(entry.Local, false, patterns) {
 			continue
 		}
 		// Expected remote-only absence is virtual presence and does not enter
@@ -609,6 +620,9 @@ func (r *Replica) rebindRoot() error {
 	r.status.PlaceholderBytes = 0
 	r.mu.Unlock()
 	r.index = map[string]IndexEntry{}
+	r.lastScanned = nil
+	r.remoteOnlyPaths, r.placeholderPaths = nil, nil
+	r.awaiting = 0
 	r.byID = map[[32]byte]string{}
 	r.byLocal = map[string]string{}
 	r.byFold = map[string]string{}
