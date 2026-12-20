@@ -76,9 +76,14 @@ type SQLiteMetaStore struct {
 	wakes     *notifications
 	release   func()
 	closeOnce sync.Once
+	key       FolderKey
 }
 
+func (*SQLiteMetaStore) publishesNotifications() {}
+
 func (s *SQLiteMetaStore) Notifications() *Notifications { return s.wakes }
+
+func (s *SQLiteMetaStore) creationKey() FolderKey { return s.key }
 
 func OpenSQLiteMetaStore(name string) (*SQLiteMetaStore, error) {
 	if name == ":memory:" {
@@ -102,6 +107,7 @@ func OpenSQLiteMetaStore(name string) (*SQLiteMetaStore, error) {
 		`CREATE TABLE IF NOT EXISTS files (folder TEXT NOT NULL, path TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(folder,path))`,
 		`CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, folder TEXT NOT NULL, data BLOB NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS garbage (id TEXT PRIMARY KEY, folder TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, writing INTEGER NOT NULL DEFAULT 0, data BLOB NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS settings (id TEXT PRIMARY KEY, value BYTEA NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, data BLOB NOT NULL)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS folder_names ON folders(owner, name) WHERE live<>0`,
 		`CREATE INDEX IF NOT EXISTS tickets_folder ON tickets(folder,id)`,
@@ -131,6 +137,11 @@ func OpenSQLiteMetaStore(name string) (*SQLiteMetaStore, error) {
 			db.Close()
 			return nil, e
 		}
+	}
+	key, e := loadCreationKey(context.Background(), db, "settings")
+	if e != nil {
+		db.Close()
+		return nil, e
 	}
 	hubName := name
 	var seq int
@@ -165,7 +176,7 @@ func OpenSQLiteMetaStore(name string) (*SQLiteMetaStore, error) {
 		return nil, e
 	}
 	wakes, release := sqliteNotifications(hubName)
-	return &SQLiteMetaStore{db: db, reads: reads, wakes: wakes, release: release}, nil
+	return &SQLiteMetaStore{db: db, reads: reads, wakes: wakes, release: release, key: key}, nil
 }
 func (s *SQLiteMetaStore) Close() error {
 	e := errors.Join(s.reads.Close(), s.db.Close())
@@ -260,6 +271,19 @@ type BlobStore interface {
 // BlobURLStore is the optional BlobStore extension for direct downloads.
 type BlobURLStore interface {
 	DownloadURL(ctx context.Context, folder, id string, ttl time.Duration) (string, error)
+}
+
+// BlobBatchDeleteStore optionally deletes multiple blobs in the same folder.
+// Return every requested ID that is now absent, even when other deletes fail.
+type BlobBatchDeleteStore interface {
+	DeleteBlobs(ctx context.Context, folder string, ids []string) (deleted []string, err error)
+}
+
+// BlobDirectUploadMinStore optionally advertises the minimum sealed size for
+// direct uploads. A zero size lets the store decide for each upload.
+type BlobDirectUploadMinStore interface {
+	BlobUploadURLStore
+	DirectUploadMin() int64
 }
 
 // BlobUploadURLStore is the optional BlobStore extension for direct uploads.
@@ -468,9 +492,9 @@ func (r *contextReader) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
-// authorizationReader is an optional fast path for per-chunk checks. Keeping each
-// check a fresh SQL query makes cross-server revocation visible without loading
-// or locking all metadata for every 64 KiB chunk.
+// authorizationReader is an optional fast path for per-chunk checks. A fresh SQL
+// query makes cross-server revocation visible without loading or locking
+// all metadata.
 type authorizationReader interface {
 	authorize(context.Context, Principal, string, bool, string, string, time.Time) (Ticket, error)
 }
@@ -775,11 +799,7 @@ func (s *SQLiteMetaStore) deleteGarbageBatch(ctx context.Context, folder string,
 			return e
 		}
 	}
-	if e = tx.Commit(); e != nil {
-		return e
-	}
-	s.wakes.notify(folder)
-	return nil
+	return tx.Commit()
 }
 
 func execIn(ctx context.Context, tx sqlTx, prefix string, args []any) error {

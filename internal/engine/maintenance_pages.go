@@ -11,11 +11,11 @@ import (
 // returns no more than its limit.
 
 type pageDialect struct {
-	ph                       func(int) string
-	table                    func(string) string
-	deleted, blob, deletedAt string
-	blobOf, deletedOf        func(column string) string
-	query                    func(context.Context, string, ...any) (*sql.Rows, func(), error)
+	ph                                 func(int) string
+	table                              func(string) string
+	deleted, blob, bareBlob, deletedAt string
+	blobOf, deletedOf                  func(column string) string
+	query                              func(context.Context, string, ...any) (*sql.Rows, func(), error)
 }
 
 func pageRows(ctx context.Context, d pageDialect, q string, args []any, scan func(*sql.Rows) error) error {
@@ -106,7 +106,7 @@ func (d pageDialect) unreferencedGarbage(ctx context.Context, folder string, key
 
 func (d pageDialect) tombstones(ctx context.Context, after, until tombstoneKey, cutoff int64, limit int) ([]tombstone, error) {
 	key := `(` + d.deletedAt + `,folder,path)`
-	q := `SELECT ` + d.deletedAt + `,folder,path,` + d.blob + ` FROM ` + d.table("files") + ` WHERE ` + d.deleted
+	q := `SELECT ` + d.deletedAt + `,folder,path,` + d.bareBlob + ` FROM ` + d.table("files") + ` WHERE ` + d.deleted
 	args := []any{}
 	arg := func(v any) string { args = append(args, v); return d.ph(len(args)) }
 	q += ` AND ` + key + `>(` + arg(after.at) + `,` + arg(after.folder) + `,` + arg(after.path) + `)`
@@ -114,7 +114,7 @@ func (d pageDialect) tombstones(ctx context.Context, after, until tombstoneKey, 
 		q += ` AND ` + key + `<=(` + arg(until.at) + `,` + arg(until.folder) + `,` + arg(until.path) + `)`
 	}
 	if cutoff > 0 {
-		q += ` AND ` + d.blob + `='' AND ` + d.deletedAt + `>0 AND ` + d.deletedAt + `<` + arg(cutoff)
+		q += ` AND ` + d.bareBlob + `='' AND ` + d.deletedAt + `>0 AND ` + d.deletedAt + `<` + arg(cutoff)
 	} else {
 		q += ` AND ` + d.blob + `<>''`
 	}
@@ -152,6 +152,7 @@ func (s *SQLiteMetaStore) pages() pageDialect {
 		table:     func(name string) string { return name },
 		deleted:   `json_extract(data,'$.Deleted')=1`,
 		blob:      `json_extract(data,'$.BlobID')`,
+		bareBlob:  `json_extract(data,'$.BlobID')`,
 		deletedAt: `json_extract(data,'$.DeletedAt')`,
 		blobOf:    func(column string) string { return `json_extract(` + column + `,'$.BlobID')` },
 		deletedOf: func(column string) string { return `COALESCE(json_extract(` + column + `,'$.Deleted'),0)` },
@@ -167,7 +168,8 @@ func (s *PostgresMetaStore) pages() pageDialect {
 		ph:        func(n int) string { return "$" + strconv.Itoa(n) },
 		table:     s.tbl,
 		deleted:   s.fn("ds_file_deleted") + `(data)`,
-		blob:      `COALESCE(` + s.fn("ds_file_blob") + `(data), '')`,
+		blob:      s.fn("ds_file_blob") + `(data)`,
+		bareBlob:  `COALESCE(` + s.fn("ds_file_blob") + `(data), '')`,
 		deletedAt: s.fn("ds_file_deleted_at") + `(data)`,
 		blobOf:    func(column string) string { return s.fn("ds_file_blob") + `(` + column + `)` },
 		deletedOf: func(column string) string { return s.fn("ds_file_deleted") + `(` + column + `)` },

@@ -371,7 +371,7 @@ func (r *Replica) contentStream(ctx context.Context, row Row) (io.ReadCloser, er
 		if e != nil {
 			return nil, e
 		}
-		return &checkedReadCloser{checkedReader{f, ctx.Err}, f}, nil
+		return &checkedReadCloser{checkedReader{r: f, ctx: ctx}, f}, nil
 	}
 	return r.download(ctx, row)
 }

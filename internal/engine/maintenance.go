@@ -12,14 +12,12 @@ import (
 
 // External hooks are bounded, even if they ignore cancellation. The semaphore
 // limits leaked workers from a broken embedding hook.
-var hookWorkers = make(chan struct{}, 32)
-
-func bounded[T any](ctx context.Context, fn func(context.Context) (T, error)) (T, error) {
+func bounded[T any](ctx context.Context, s *Server, fn func(context.Context) (T, error)) (T, error) {
 	var zero T
 	c, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	select {
-	case hookWorkers <- struct{}{}:
+	case s.hookWorkers <- struct{}{}:
 	case <-c.Done():
 		return zero, c.Err()
 	}
@@ -28,7 +26,7 @@ func bounded[T any](ctx context.Context, fn func(context.Context) (T, error)) (T
 		e error
 	}
 	ch := make(chan result, 1)
-	go func() { defer func() { <-hookWorkers }(); v, e := fn(c); ch <- result{v, e} }()
+	go func() { defer func() { <-s.hookWorkers }(); v, e := fn(c); ch <- result{v, e} }()
 	select {
 	case r := <-ch:
 		return r.v, r.e
@@ -170,6 +168,12 @@ func maintenanceScope(ctx context.Context, folder string, paths, tickets, garbag
 	return context.WithValue(ctx, scopeKey{}, Scope{Folder: folder, Paths: paths, Tickets: tickets, Garbage: garbage})
 }
 
+const (
+	streamCheckInterval = time.Second
+	// An in-flight lease covers the check interval even with a short reservation TTL.
+	streamLeaseFloor = 2 * streamCheckInterval
+)
+
 func (s *Server) renew(ctx context.Context, p Principal, id, tid string) error {
 	ctx = context.WithValue(ctx, noFilesKey{}, true)
 	t, e := s.ticket(ctx, p, id, tid)
@@ -223,17 +227,33 @@ func (s *Server) renew(ctx context.Context, p Principal, id, tid string) error {
 }
 
 type renewingReader struct {
-	r     io.Reader
-	renew func() error
+	r       io.Reader
+	renew   func() error
+	now     func() time.Time
+	checked time.Time
+	failure error
+}
+
+func (r *renewingReader) check() error {
+	if r.failure != nil {
+		return r.failure
+	}
+	now := r.now()
+	if !r.checked.IsZero() && now.Sub(r.checked) < streamCheckInterval {
+		return nil
+	}
+	r.failure = r.renew()
+	r.checked = r.now()
+	return r.failure
 }
 
 func (r *renewingReader) Read(p []byte) (int, error) {
-	if e := r.renew(); e != nil {
+	if e := r.check(); e != nil {
 		return 0, e
 	}
 	n, e := r.r.Read(p)
 	if n > 0 {
-		if re := r.renew(); re != nil {
+		if re := r.check(); re != nil {
 			return 0, re
 		}
 	}

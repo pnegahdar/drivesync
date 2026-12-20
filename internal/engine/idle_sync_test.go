@@ -122,7 +122,13 @@ func idleFolder(t *testing.T) (*Server, func(Principal) Client, Folder, FolderKe
 	t.Helper()
 	s, _ := testServer(t)
 	s.waitDeadline = time.Nanosecond
-	makeClient := clients(t, s, true)
+	httpClient := clients(t, s, true)
+	makeClient := func(p Principal) Client {
+		c := httpClient(p).(*HTTPClient)
+		// The tests advance their clock and drive every poll themselves.
+		c.waits.gather = -1
+		return c
+	}
 	f, k := folderFor(t, makeClient(owner), Limits{})
 	return s, makeClient, f, k
 }

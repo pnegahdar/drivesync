@@ -77,6 +77,19 @@ type BlobURLStore interface {
 	DownloadURL(ctx context.Context, folder, id string, ttl time.Duration) (string, error)
 }
 
+// BlobBatchDeleteStore optionally deletes multiple blobs in the same folder.
+// Return every requested ID that is now absent, even when other deletes fail.
+type BlobBatchDeleteStore interface {
+	DeleteBlobs(ctx context.Context, folder string, ids []string) (deleted []string, err error)
+}
+
+// BlobDirectUploadMinStore optionally advertises the minimum sealed size for
+// direct uploads. A zero size lets the store decide for each upload.
+type BlobDirectUploadMinStore interface {
+	BlobUploadURLStore
+	DirectUploadMin() int64
+}
+
 // BlobUploadURLStore is an optional BlobStore extension. When the authority's
 // store implements it, an authorized upload answers with a URL that the
 // replica PUTs the sealed blob to directly, so blob bytes skip the authority.

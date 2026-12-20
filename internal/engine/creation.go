@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"time"
@@ -29,7 +30,7 @@ func (s *Server) PrepareFolder(ctx context.Context, p Principal) (FolderChalleng
 	return v, nil
 }
 func (s *Server) creationMAC(p Principal, id string, expiry []byte) []byte {
-	h := hmac.New(sha256.New, s.wakes.creationKey[:])
+	h := hmac.New(sha256.New, s.creationKey[:])
 	h.Write([]byte("drivesync/folder-creation/"))
 	h.Write([]byte(principalKey(p)))
 	h.Write([]byte(id))
@@ -53,4 +54,24 @@ func CreateFolder(ctx context.Context, c Client, spec FolderSpec, k FolderKey) (
 	spec.ID, spec.CreationProof = v.ID, v.Proof
 	spec.KeyCheck = KeyCheck(k, v.ID)
 	return c.CreateFolder(ctx, spec)
+}
+
+// The first opener stores the key. Every later opener reads that same value.
+func loadCreationKey(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, table string) (FolderKey, error) {
+	key := NewFolderKey()
+	if _, err := db.ExecContext(ctx, "INSERT INTO "+table+" (id, value) VALUES ('creation_key', ?) ON CONFLICT DO NOTHING", key[:]); err != nil {
+		return FolderKey{}, err
+	}
+	var value []byte
+	if err := db.QueryRowContext(ctx, "SELECT value FROM "+table+" WHERE id='creation_key'").Scan(&value); err != nil {
+		return FolderKey{}, err
+	}
+	if len(value) != len(key) {
+		return FolderKey{}, ErrInvalid
+	}
+	copy(key[:], value)
+	return key, nil
 }

@@ -20,6 +20,9 @@ type ServerOptions struct {
 	// Zero keeps the default of 256. Embedders that share one principal
 	// across many clients set this higher.
 	MaxWaitsPerPrincipal int
+	// FolderAccess may restrict access further for multiplexed HTTP waits.
+	// An omitted folder is denied. An error fails the whole request.
+	FolderAccess func(ctx context.Context, p Principal, folders []string) (map[string]bool, error)
 	// SnapshotRows is the live-row count at which a folder whose blob store
 	// signs URLs offers new replicas a packed snapshot. Zero selects 1,000;
 	// negative disables snapshots.
@@ -52,6 +55,11 @@ func NewServer(meta *MetaStore, blobs BlobStore, opts ServerOptions) *Server {
 		s.Now = opts.Clock
 	}
 	s.SnapshotRows = opts.SnapshotRows
+	if opts.FolderAccess != nil {
+		s.FolderAccess = func(ctx context.Context, p engine.Principal, folders []string) (map[string]bool, error) {
+			return opts.FolderAccess(ctx, Principal(p), folders)
+		}
+	}
 	if opts.MaintenanceError != nil {
 		s.MaintenanceError = func(e error) { opts.MaintenanceError(publicError(e)) }
 	}

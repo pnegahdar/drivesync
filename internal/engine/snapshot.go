@@ -291,7 +291,7 @@ func (s *Server) writeSnapshot(ctx context.Context, id string) (snapshotInfo, er
 	blob := SnapshotBlobID
 	// Blobs are immutable, so a rebuild deletes and publishes again. A reader
 	// holding the old URL fails and falls back to Changes.
-	if _, e = bounded(ctx, func(c context.Context) (struct{}, error) { return struct{}{}, s.Blobs.Delete(c, id, blob) }); e != nil && !errors.Is(e, os.ErrNotExist) {
+	if _, e = bounded(ctx, s, func(c context.Context) (struct{}, error) { return struct{}{}, s.Blobs.Delete(c, id, blob) }); e != nil && !errors.Is(e, os.ErrNotExist) {
 		return snapshotInfo{}, e
 	}
 	// A failed Put publishes nothing, by the BlobStore contract.
@@ -301,7 +301,7 @@ func (s *Server) writeSnapshot(ctx context.Context, id string) (snapshotInfo, er
 	// Deletion cleanup removes the snapshot before the folder record. A
 	// publication that finished after that cleanup removes itself here.
 	if st, e := s.folderSnapshotState(ctx, id); e != nil || st.gone {
-		_, _ = bounded(context.WithoutCancel(ctx), func(c context.Context) (struct{}, error) { return struct{}{}, s.Blobs.Delete(c, id, blob) })
+		_, _ = bounded(context.WithoutCancel(ctx), s, func(c context.Context) (struct{}, error) { return struct{}{}, s.Blobs.Delete(c, id, blob) })
 		if e == nil {
 			e = ErrDenied
 		}
@@ -321,7 +321,7 @@ func (s *Server) dropSmallSnapshot(ctx context.Context, id string) {
 	if !known || building {
 		return
 	}
-	if _, e := bounded(ctx, func(c context.Context) (struct{}, error) {
+	if _, e := bounded(ctx, s, func(c context.Context) (struct{}, error) {
 		return struct{}{}, s.Blobs.Delete(c, id, SnapshotBlobID)
 	}); e == nil || errors.Is(e, os.ErrNotExist) {
 		s.cacheSnapshot(id, snapshotInfo{}, false)
@@ -330,7 +330,7 @@ func (s *Server) dropSmallSnapshot(ctx context.Context, id string) {
 
 // deleteSnapshot runs in folder cleanup before the folder record is removed.
 func (s *Server) deleteSnapshot(ctx context.Context, id string) error {
-	_, e := bounded(ctx, func(c context.Context) (struct{}, error) {
+	_, e := bounded(ctx, s, func(c context.Context) (struct{}, error) {
 		return struct{}{}, s.Blobs.Delete(c, id, SnapshotBlobID)
 	})
 	if e != nil && !errors.Is(e, os.ErrNotExist) {

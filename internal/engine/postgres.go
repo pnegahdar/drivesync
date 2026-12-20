@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,8 +19,8 @@ import (
 )
 
 // Advisory-lock classes. Folder is always taken before owner so two writers
-// cannot deadlock on the same pair. lockMaintenance is the old session-lock
-// class. Maintenance is a lease row now, and this class is not taken.
+// cannot deadlock on the same pair. lockMaintenance serializes schema setup.
+// Background maintenance uses a lease row.
 const (
 	lockFolder      int32 = 1
 	lockOwner       int32 = 2
@@ -51,14 +52,17 @@ const (
 // must allow at least three connections: one stays on LISTEN and two remain
 // for transactions. Unlimited (MaxOpenConnections 0) is accepted. Garbage
 // collection claims a lease row and does not hold a pooled connection.
+// No method holds a pooled connection while acquiring another.
 type PostgresMetaStore struct {
-	db      *sql.DB
-	schema  string
-	channel string
-	holder  string
-	wakes   *notifications
-	cancel  context.CancelFunc
-	stopped chan struct{}
+	db              *sql.DB
+	schema          string
+	channel         string
+	holder          string
+	wakes           *notifications
+	cancel          context.CancelFunc
+	stopped         chan struct{}
+	key             FolderKey
+	changesRowsRead func()
 }
 
 // notifyChannel is drivesync_ plus 16 hex chars of the schema hash. Postgres
@@ -71,6 +75,8 @@ func notifyChannel(schema string) string {
 // advisoryIdentity mixes the schema into an advisory-lock key so two schemas
 // in one database do not share folder, owner, or maintenance locks.
 func advisoryIdentity(schema, key string) string { return schema + "\x1f" + key }
+
+func (*PostgresMetaStore) publishesNotifications() {}
 
 func (s *PostgresMetaStore) Notifications() *Notifications { return s.wakes }
 
@@ -95,8 +101,7 @@ func validSchema(name string) bool {
 
 // OpenPostgresMetaStore creates schema when it is missing and starts the
 // cross-process listener. An empty schema name uses "drivesync". schema must
-// be a lowercase identifier. There is no migration path: the tables are the
-// prototype shape and are created with IF NOT EXISTS. db must allow at least
+// be a lowercase identifier. db must allow at least
 // three connections. See PostgresMetaStore.
 func OpenPostgresMetaStore(ctx context.Context, db *sql.DB, schema string) (*PostgresMetaStore, error) {
 	if schema == "" {
@@ -113,7 +118,52 @@ func OpenPostgresMetaStore(ctx context.Context, db *sql.DB, schema string) (*Pos
 	if n := db.Stats().MaxOpenConnections; n > 0 && n < minPoolConns {
 		return nil, fmt.Errorf("drivesync: postgres pool allows %d connections; OpenPostgresMetaStore needs at least 3 (one for LISTEN and two for transactions)", n)
 	}
-	ident := `"` + schema + `"`
+	listenCtx, cancel := context.WithCancel(context.Background())
+	s := &PostgresMetaStore{
+		db:      db,
+		schema:  schema,
+		channel: notifyChannel(schema),
+		holder:  randomID(),
+		wakes:   newNotifications(),
+		cancel:  cancel,
+		stopped: make(chan struct{}),
+	}
+	if err := s.initSchema(ctx); err != nil {
+		cancel()
+		return nil, err
+	}
+	go s.listen(listenCtx)
+	return s, nil
+}
+
+func (s *PostgresMetaStore) initSchema(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	// Keep startup serialized across the nontransactional index builds as well.
+	if err = s.lockSchema(ctx, conn); err != nil {
+		// The server may have granted the lock just as the caller cancelled.
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		return err
+	}
+	defer func() {
+		release, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if _, err := conn.ExecContext(release, "SELECT pg_advisory_unlock($1, hashtext($2))", lockMaintenance, s.schema); err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1, hashtext($2))", lockMaintenance, s.schema); err != nil {
+		return err
+	}
+	ident := `"` + s.schema + `"`
 	ddl := []string{
 		`CREATE SCHEMA IF NOT EXISTS ` + ident,
 		`CREATE TABLE IF NOT EXISTS ` + ident + `.folders (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', live INTEGER NOT NULL DEFAULT 1, data BYTEA NOT NULL)`,
@@ -128,32 +178,79 @@ func OpenPostgresMetaStore(ctx context.Context, db *sql.DB, schema string) (*Pos
 		`CREATE OR REPLACE FUNCTION ` + ident + `.ds_file_deleted_at(data bytea) RETURNS bigint LANGUAGE sql IMMUTABLE AS $$ SELECT COALESCE(NULLIF(convert_from(data, 'UTF8')::jsonb->>'DeletedAt', '')::bigint, 0) $$`,
 		`CREATE INDEX IF NOT EXISTS files_version ON ` + ident + `.files (folder, ` + ident + `.ds_file_version(data), path)`,
 		`CREATE INDEX IF NOT EXISTS files_blob ON ` + ident + `.files (folder, ` + ident + `.ds_file_blob(data))`,
-		`CREATE INDEX IF NOT EXISTS files_tombstones ON ` + ident + `.files (` + ident + `.ds_file_deleted_at(data), folder) WHERE ` + ident + `.ds_file_deleted(data)`,
 		`CREATE TABLE IF NOT EXISTS ` + ident + `.tickets (id TEXT PRIMARY KEY, folder TEXT NOT NULL, data BYTEA NOT NULL)`,
+		`ALTER TABLE ` + ident + `.tickets ADD COLUMN IF NOT EXISTS path TEXT NOT NULL DEFAULT ''`,
+		`CREATE INDEX IF NOT EXISTS tickets_folder_path ON ` + ident + `.tickets(folder, path)`,
 		`CREATE INDEX IF NOT EXISTS tickets_folder ON ` + ident + `.tickets(folder, id)`,
 		`CREATE TABLE IF NOT EXISTS ` + ident + `.garbage (id TEXT PRIMARY KEY, folder TEXT NOT NULL, size BIGINT NOT NULL DEFAULT 0, writing INTEGER NOT NULL DEFAULT 0, data BYTEA NOT NULL)`,
 		`CREATE INDEX IF NOT EXISTS garbage_folder ON ` + ident + `.garbage(folder, id)`,
 		`CREATE TABLE IF NOT EXISTS ` + ident + `.accounts (id TEXT PRIMARY KEY, data BYTEA NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS ` + ident + `.settings (id TEXT PRIMARY KEY, value BYTEA NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS ` + ident + `.maintenance (id INTEGER PRIMARY KEY, holder TEXT NOT NULL, expires BIGINT NOT NULL)`,
 	}
+
 	for _, q := range ddl {
-		if _, err := db.ExecContext(ctx, q); err != nil {
-			return nil, err
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return err
 		}
 	}
-	listenCtx, cancel := context.WithCancel(context.Background())
-	s := &PostgresMetaStore{
-		db:      db,
-		schema:  schema,
-		channel: notifyChannel(schema),
-		holder:  randomID(),
-		wakes:   newNotifications(),
-		cancel:  cancel,
-		stopped: make(chan struct{}),
+	s.key, err = loadCreationKey(ctx, boundTx{Tx: tx, dollar: true}, s.tbl("settings"))
+	if err != nil {
+		return err
 	}
-	go s.listen(listenCtx)
-	return s, nil
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+
+	blob := s.fn("ds_file_blob") + "(data)"
+	deleted := s.fn("ds_file_deleted") + "(data)"
+	tombstones := s.tbl("files") + " (" + s.fn("ds_file_deleted_at") + "(data), folder, path) WHERE " + deleted
+	for _, idx := range []struct{ name, definition string }{
+		{"folders_deleted", s.tbl("folders") + " (id) WHERE live = 0"},
+		{"files_tombstone_blobs", tombstones + " AND " + blob + " <> ''"},
+		{"files_tombstone_bare", tombstones + " AND COALESCE(" + blob + ", '') = ''"},
+	} {
+		var invalid bool
+		err := conn.QueryRowContext(ctx, `SELECT EXISTS(
+   SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+   JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname=$1 AND c.relname=$2 AND NOT i.indisvalid)`, s.schema, idx.name).Scan(&invalid)
+		if err != nil {
+			return err
+		}
+		if invalid {
+			if _, err := conn.ExecContext(ctx, "DROP INDEX CONCURRENTLY "+s.tbl(idx.name)); err != nil {
+				return err
+			}
+		}
+		if _, err := conn.ExecContext(ctx, "CREATE INDEX CONCURRENTLY IF NOT EXISTS "+idx.name+" ON "+idx.definition); err != nil {
+			return err
+		}
+	}
+	_, err = conn.ExecContext(ctx, "DROP INDEX IF EXISTS "+s.tbl("files_tombstones"))
+	return err
 }
+
+// A blocking advisory lock would hold a snapshot while waiting. A concurrent
+// index build could then wait for that snapshot while holding the schema lock.
+func (s *PostgresMetaStore) lockSchema(ctx context.Context, conn *sql.Conn) error {
+	for {
+		var locked bool
+		err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1, hashtext($2))", lockMaintenance, s.schema).Scan(&locked)
+		if err != nil || locked {
+			return err
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (s *PostgresMetaStore) creationKey() FolderKey { return s.key }
 
 func (s *PostgresMetaStore) Close() error {
 	s.cancel()
@@ -261,11 +358,9 @@ func serializationFailure(err error) bool {
 	return false
 }
 
-func setLocalLimits(ctx context.Context, tx sqlTx) error {
-	if _, err := tx.ExecContext(ctx, "SET LOCAL lock_timeout = '4s'"); err != nil {
-		return err
-	}
-	_, err := tx.ExecContext(ctx, "SET LOCAL idle_in_transaction_session_timeout = '8s'")
+func (s *PostgresMetaStore) setLocalLimits(ctx context.Context, tx sqlTx) error {
+	// Indexes answer folder-scoped lookups. A seq scan would read other tenants.
+	_, err := tx.ExecContext(ctx, "SELECT set_config('search_path',$1,true), set_config('enable_seqscan','off',true), set_config('lock_timeout','4s',true), set_config('idle_in_transaction_session_timeout','8s',true)", s.schema)
 	return err
 }
 
@@ -284,14 +379,7 @@ func (s *PostgresMetaStore) transactionOnce(ctx context.Context, fn func(*Metada
 	}
 	defer tx.Rollback()
 	btx := boundTx{Tx: tx, dollar: true}
-	if _, err = btx.ExecContext(ctx, "SELECT set_config('search_path', $1, true)", s.schema); err != nil {
-		return err
-	}
-	// Indexes answer folder-scoped lookups. A seq scan would read other tenants.
-	if _, err = btx.ExecContext(ctx, "SET LOCAL enable_seqscan = off"); err != nil {
-		return err
-	}
-	if err = setLocalLimits(ctx, btx); err != nil {
+	if err = s.setLocalLimits(ctx, btx); err != nil {
 		return err
 	}
 	if !scope.ReadOnly {
@@ -324,13 +412,7 @@ func (s *PostgresMetaStore) transactionOnce(ctx context.Context, fn func(*Metada
 			return err
 		}
 	}
-	if err = tx.Commit(); err != nil {
-		return err
-	}
-	for id := range changed {
-		s.wakes.notify(id)
-	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *PostgresMetaStore) advisory(ctx context.Context, tx sqlTx, class int32, key string) error {
@@ -422,7 +504,7 @@ func (s *PostgresMetaStore) tryMaintenance(ctx context.Context) (func(), bool, e
 			}
 			defer tx.Rollback()
 			btx := boundTx{Tx: tx, dollar: true}
-			if err = setLocalLimits(c, btx); err != nil {
+			if err = s.setLocalLimits(c, btx); err != nil {
 				return
 			}
 			if _, err = btx.ExecContext(c, `UPDATE `+s.tbl("maintenance")+` SET expires=0 WHERE holder=$1`, s.holder); err != nil {
@@ -440,7 +522,7 @@ func (s *PostgresMetaStore) claimMaintenance(ctx context.Context) (bool, error) 
 	}
 	defer tx.Rollback()
 	btx := boundTx{Tx: tx, dollar: true}
-	if err = setLocalLimits(ctx, btx); err != nil {
+	if err = s.setLocalLimits(ctx, btx); err != nil {
 		return false, err
 	}
 	now := time.Now().UnixNano()
@@ -464,17 +546,40 @@ WHERE m.expires < $3 OR m.holder = excluded.holder`, s.holder, exp, now)
 func (s *PostgresMetaStore) tbl(name string) string { return `"` + s.schema + `".` + name }
 func (s *PostgresMetaStore) fn(name string) string  { return `"` + s.schema + `".` + name }
 
+type sqlRowQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 func (s *PostgresMetaStore) authorize(ctx context.Context, p Principal, id string, write bool, ticket, blob string, now time.Time) (Ticket, error) {
+	t, err := s.authorizedTicket(ctx, s.db, p, id, write, ticket)
+	if err != nil {
+		return Ticket{}, err
+	}
+	if ticket != "" && !t.Expires.After(now) {
+		return Ticket{}, ErrExpired
+	}
+	if blob != "" {
+		ok, err := s.liveBlob(ctx, id, blob)
+		if err != nil {
+			return Ticket{}, err
+		}
+		if !ok {
+			return Ticket{}, ErrDenied
+		}
+	}
+	return t, nil
+}
+
+func (s *PostgresMetaStore) authorizedTicket(ctx context.Context, db sqlRowQuerier, p Principal, id string, write bool, ticket string) (Ticket, error) {
 	if !p.valid() {
 		return Ticket{}, ErrDenied
 	}
-	query := `SELECT g.data, COALESCE(t.data, 'null'), f.data FROM ` + s.tbl("grants") + ` g JOIN ` + s.tbl("folders") + ` f ON f.id=g.folder LEFT JOIN ` + s.tbl("tickets") + ` t ON t.id=$1 AND t.folder=g.folder WHERE g.folder=$2 AND g.principal=$3`
-	args := []any{ticket, id, principalKey(p)}
+	query := `SELECT g.data, COALESCE(t.data, 'null'), f.data FROM ` + s.tbl("grants") + ` g JOIN ` + s.tbl("folders") + ` f ON f.id=g.folder LEFT JOIN ` + s.tbl("tickets") + ` t ON t.id=$1 AND t.folder=g.folder WHERE g.folder=$2 AND g.principal=$3 AND f.live<>0`
 	if ticket != "" {
 		query += ` AND t.id IS NOT NULL`
 	}
 	var roleJSON, ticketJSON, folderJSON []byte
-	err := s.db.QueryRowContext(ctx, query, args...).Scan(&roleJSON, &ticketJSON, &folderJSON)
+	err := db.QueryRowContext(ctx, query, ticket, id, principalKey(p)).Scan(&roleJSON, &ticketJSON, &folderJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Ticket{}, ErrDenied
 	}
@@ -491,29 +596,51 @@ func (s *PostgresMetaStore) authorize(ctx context.Context, p Principal, id strin
 	var t Ticket
 	if ticket != "" {
 		if err = json.Unmarshal(ticketJSON, &t); err != nil {
-			return t, err
-		}
-		if t.FolderID != id || t.Principal != p {
-			return Ticket{}, ErrDenied
-		}
-		var folder FolderRecord
-		if err = json.Unmarshal(folderJSON, &folder); err != nil || t.AuthEpoch != folder.AuthEpoch {
-			return Ticket{}, ErrDenied
-		}
-		if !t.Expires.After(now) {
-			return Ticket{}, ErrExpired
-		}
-	}
-	if blob != "" {
-		ok, err := s.liveBlob(ctx, id, blob)
-		if err != nil {
 			return Ticket{}, err
 		}
-		if !ok {
+		var folder FolderRecord
+		if err = json.Unmarshal(folderJSON, &folder); err != nil || t.AuthEpoch != folder.AuthEpoch || t.FolderID != id || t.Principal != p {
 			return Ticket{}, ErrDenied
 		}
 	}
 	return t, nil
+}
+
+// updateUploadTicket changes only publication state. The reservation's
+// contribution to folder and owner counters stays the same, so the folder
+// lock serializes this write with cancellation, revocation and maintenance.
+func (s *PostgresMetaStore) updateUploadTicket(ctx context.Context, p Principal, id, tid string, update func(*Ticket) error) error {
+	if !validID(tid) {
+		return ErrDenied
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = s.setLocalLimits(ctx, tx); err != nil {
+		return err
+	}
+	if err = s.advisory(ctx, tx, lockFolder, id); err != nil {
+		return err
+	}
+	ticket, err := s.authorizedTicket(ctx, tx, p, id, true, tid)
+	if err != nil {
+		return err
+	}
+	if err = update(&ticket); err != nil {
+		return err
+	}
+	data, err := json.Marshal(ticket)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE tickets SET data=$1,path=$2 WHERE id=$3 AND folder=$4", data, ticket.PathID, tid, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *PostgresMetaStore) liveBlob(ctx context.Context, folder, blob string) (bool, error) {
@@ -530,45 +657,89 @@ func (s *PostgresMetaStore) liveBlob(ctx context.Context, folder, blob string) (
 	return err == nil, err
 }
 
-func (s *PostgresMetaStore) folderVersion(ctx context.Context, p Principal, id string) (uint64, error) {
+func (s *PostgresMetaStore) readFolder(ctx context.Context, db sqlRowQuerier, p Principal, id string) (FolderRecord, error) {
 	if !p.valid() {
-		return 0, ErrDenied
+		return FolderRecord{}, ErrDenied
 	}
 	var folderJSON, roleJSON []byte
-	err := s.db.QueryRowContext(ctx, `SELECT f.data, g.data FROM `+s.tbl("grants")+` g JOIN `+s.tbl("folders")+` f ON f.id=g.folder WHERE g.folder=$1 AND g.principal=$2`, id, principalKey(p)).Scan(&folderJSON, &roleJSON)
+	err := db.QueryRowContext(ctx, `SELECT f.data, g.data FROM `+s.tbl("grants")+` g JOIN `+s.tbl("folders")+` f ON f.id=g.folder WHERE g.folder=$1 AND g.principal=$2`, id, principalKey(p)).Scan(&folderJSON, &roleJSON)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, ErrDenied
+		return FolderRecord{}, ErrDenied
 	}
 	if err != nil {
-		return 0, err
+		return FolderRecord{}, err
 	}
 	var role Role
 	var folder FolderRecord
 	if err = json.Unmarshal(roleJSON, &role); err != nil {
-		return 0, err
+		return FolderRecord{}, err
 	}
 	if err = json.Unmarshal(folderJSON, &folder); err != nil {
-		return 0, err
+		return FolderRecord{}, err
 	}
-	if role != Owner && role != Writer && role != Reader {
-		return 0, ErrDenied
+	if folder.Deleted || (role != Owner && role != Writer && role != Reader) {
+		return FolderRecord{}, ErrDenied
 	}
-	return folder.Folder.Version, nil
+	return folder, nil
+}
+
+func (s *PostgresMetaStore) folderVersion(ctx context.Context, p Principal, id string) (uint64, error) {
+	folder, err := s.readFolder(ctx, s.db, p, id)
+	return folder.Folder.Version, err
+}
+
+func (s *PostgresMetaStore) liveBlobs(ctx context.Context, p Principal, id string, blobs []string) error {
+	tx, err := s.readTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = s.readFolder(ctx, tx, p, id); err != nil {
+		return err
+	}
+	missing := make(map[string]bool, len(blobs))
+	for _, blob := range blobs {
+		if !validID(blob) {
+			return ErrDenied
+		}
+		missing[blob] = true
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	blob := s.fn("ds_file_blob") + "(data)"
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT `+blob+` FROM `+s.tbl("files")+` WHERE folder=$1 AND `+blob+`=ANY($2) AND NOT `+s.fn("ds_file_deleted")+`(data)`, id, blobs)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var found string
+		if err := rows.Scan(&found); err != nil {
+			return err
+		}
+		delete(missing, found)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(missing) != 0 {
+		return ErrDenied
+	}
+	return nil
 }
 
 func (s *PostgresMetaStore) changesPage(ctx context.Context, p Principal, id string, after, until uint64, page string) (Delta, error) {
-	version, err := s.folderVersion(ctx, p, id)
+	tx, err := s.readTx(ctx)
 	if err != nil {
 		return Delta{}, err
 	}
-	var folderJSON []byte
-	if err = s.db.QueryRowContext(ctx, `SELECT data FROM `+s.tbl("folders")+` WHERE id=$1`, id).Scan(&folderJSON); err != nil {
+	defer tx.Rollback()
+	folder, err := s.readFolder(ctx, tx, p, id)
+	if err != nil {
 		return Delta{}, err
 	}
-	var folder FolderRecord
-	if err = json.Unmarshal(folderJSON, &folder); err != nil {
-		return Delta{}, err
-	}
+	version := folder.Folder.Version
 	if after > version {
 		return Delta{}, ErrInvalid
 	}
@@ -585,9 +756,6 @@ func (s *PostgresMetaStore) changesPage(ctx context.Context, p Principal, id str
 	// Caught up incrementally: no row can have a version in (after, until].
 	// Reading the folder's files here made an idle pull cost the whole tree.
 	if !mode.full && mode.path == "" && after >= until {
-		if _, err = s.folderVersion(ctx, p, id); err != nil {
-			return Delta{}, err
-		}
 		return Delta{Version: until, Horizon: mode.horizon}, nil
 	}
 	ver := s.fn("ds_file_version")
@@ -597,11 +765,6 @@ func (s *PostgresMetaStore) changesPage(ctx context.Context, p Principal, id str
 		query = `SELECT data FROM ` + s.tbl("files") + ` WHERE folder=$1 AND path>$2 ORDER BY path LIMIT 513`
 		args = []any{id, mode.path}
 	}
-	tx, err := s.readTx(ctx)
-	if err != nil {
-		return Delta{}, err
-	}
-	defer tx.Rollback()
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return Delta{}, err
@@ -627,8 +790,8 @@ func (s *PostgresMetaStore) changesPage(ctx context.Context, p Principal, id str
 		return Delta{}, err
 	}
 	rows.Close()
-	if _, err = s.folderVersion(ctx, p, id); err != nil {
-		return Delta{}, err
+	if s.changesRowsRead != nil {
+		s.changesRowsRead()
 	}
 	return out, nil
 }
@@ -638,17 +801,11 @@ func (s *PostgresMetaStore) listFolders(ctx context.Context, p Principal) ([]Fol
 	defer cancel()
 	// Stale statistics would seq-scan grants and grow with other tenants'
 	// folders. The principal index answers this lookup.
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := s.readTx(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, "SET LOCAL enable_seqscan = off"); err != nil {
-		return nil, err
-	}
-	if err = setLocalLimits(ctx, boundTx{Tx: tx, dollar: true}); err != nil {
-		return nil, err
-	}
 	rows, err := tx.QueryContext(ctx, `
 SELECT f.data, g.data
 FROM `+s.tbl("grants")+` g
@@ -700,15 +857,7 @@ func (s *PostgresMetaStore) readTx(ctx context.Context) (*sql.Tx, error) {
 		return nil, err
 	}
 	btx := boundTx{Tx: tx, dollar: true}
-	if _, err = btx.ExecContext(ctx, "SELECT set_config('search_path', $1, true)", s.schema); err != nil {
-		tx.Rollback()
-		return nil, err
-	}
-	if _, err = btx.ExecContext(ctx, "SET LOCAL enable_seqscan = off"); err != nil {
-		tx.Rollback()
-		return nil, err
-	}
-	if err = setLocalLimits(ctx, btx); err != nil {
+	if err = s.setLocalLimits(ctx, btx); err != nil {
 		tx.Rollback()
 		return nil, err
 	}

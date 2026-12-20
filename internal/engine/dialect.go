@@ -65,18 +65,35 @@ func isUniqueViolation(err error) bool {
 	return strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "SQLSTATE 23505")
 }
 
+type folderWaitState struct {
+	version, horizon uint64
+	deleted          bool
+	authEpoch        string
+	owner            Principal
+}
+
+func waitState(f FolderRecord) folderWaitState {
+	return folderWaitState{
+		version:   f.Folder.Version,
+		horizon:   f.Folder.Horizon,
+		deleted:   f.Deleted,
+		authEpoch: f.AuthEpoch,
+		owner:     f.Folder.Owner,
+	}
+}
+
 // persistScoped loads the scoped rows, runs fn, and writes the diff.
-// It does not commit. ticketPathsInGo selects ticket rows by PathID in process
-// so Postgres does not evaluate JSON in the query. A read-only scope returns
+// It does not commit. Postgres filters legacy ticket rows by PathID in Go. A read-only scope returns
 // after the callback and leaves the caller to roll the snapshot back.
-func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, ticketPathsInGo bool) (map[string]bool, error) {
+func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, postgres bool) (map[string]bool, error) {
 	scope, scoped := ScopeFromContext(ctx)
 	var e error
 	m := newMetadata()
 	old := map[string]map[string][]byte{}
+	beforeFolders := map[string]folderWaitState{}
 	// The expression each dialect's files_blob index is built on.
 	blobColumn := "json_extract(data,'$.BlobID')"
-	if ticketPathsInGo {
+	if postgres {
 		blobColumn = "ds_file_blob(data)"
 	}
 	for _, table := range []string{"folders", "grants", "files", "tickets", "garbage"} {
@@ -149,7 +166,10 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, tick
 				m.transfersPartial = true
 				if len(scope.TicketPaths) == 0 {
 					q += " AND FALSE"
-				} else if !ticketPathsInGo {
+				} else if postgres {
+					q += " AND (path = ANY(?) OR path = '')"
+					args = append(args, scope.TicketPaths)
+				} else {
 					q += " AND json_extract(data,'$.PathID') IN (" + strings.TrimSuffix(strings.Repeat("?,", len(scope.TicketPaths)), ",") + ")"
 					for _, pid := range scope.TicketPaths {
 						args = append(args, pid)
@@ -183,7 +203,7 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, tick
 				rs.Close()
 				return nil, e
 			}
-			if ticketPathsInGo && table == "tickets" {
+			if postgres && table == "tickets" {
 				if scope, ok := ScopeFromContext(ctx); ok && scope.TicketPaths != nil {
 					var probe Ticket
 					if json.Unmarshal(data, &probe) == nil && !ticketPathSelected(scope.TicketPaths, probe.PathID) {
@@ -210,6 +230,9 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, tick
 				var v FolderRecord
 				if e = json.Unmarshal(data, &v); e == nil {
 					v.Grants = map[string]Role{}
+					if !scope.ReadOnly {
+						beforeFolders[id] = waitState(v)
+					}
 					m.Folders[id] = v
 					if m.Files[id] == nil {
 						m.Files[id] = map[string]Row{}
@@ -357,6 +380,11 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, tick
 		if table == "folders" {
 			width = 5
 		}
+		if postgres && table == "tickets" {
+			prefix = "INSERT INTO tickets(id,folder,path,data) VALUES "
+			suffix = " ON CONFLICT(id) DO UPDATE SET data=excluded.data,folder=excluded.folder,path=excluded.path"
+			width = 4
+		}
 		if table == "garbage" {
 			prefix = "INSERT INTO garbage(id,folder,size,writing,data) VALUES "
 			suffix = " ON CONFLICT(id) DO UPDATE SET data=excluded.data,folder=excluded.folder,size=excluded.size,writing=excluded.writing"
@@ -378,7 +406,11 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, tick
 				}
 				args = []any{id, principalKey(m.Folders[id].Folder.Owner), m.Folders[id].Folder.Name, live, b}
 			case "tickets":
-				args = []any{id, m.Tickets[id].FolderID, b}
+				ticket := m.Tickets[id]
+				args = []any{id, ticket.FolderID, b}
+				if postgres {
+					args = []any{id, ticket.FolderID, ticket.PathID, b}
+				}
 			case "garbage":
 				writing := 0
 				if m.Garbage[id].Writing {
@@ -439,22 +471,25 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, tick
 		}
 	}
 	changed := map[string]bool{}
-	for _, table := range []string{"folders", "grants"} {
-		for id, b := range next[table] {
-			if !bytes.Equal(b, old[table][id]) {
-				if table == "grants" {
-					id = id[:32]
-				}
-				changed[id] = true
-			}
+	for id, f := range m.Folders {
+		if before, ok := beforeFolders[id]; !ok || before != waitState(f) {
+			changed[id] = true
 		}
-		for id := range old[table] {
-			if _, ok := next[table][id]; !ok {
-				if table == "grants" {
-					id = id[:32]
-				}
-				changed[id] = true
-			}
+	}
+	for id := range beforeFolders {
+		if _, ok := m.Folders[id]; !ok {
+			changed[id] = true
+		}
+	}
+
+	for id, data := range next["grants"] {
+		if !bytes.Equal(data, old["grants"][id]) {
+			changed[id[:32]] = true
+		}
+	}
+	for id := range old["grants"] {
+		if _, ok := next["grants"][id]; !ok {
+			changed[id[:32]] = true
 		}
 	}
 	return changed, nil

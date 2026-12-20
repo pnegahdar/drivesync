@@ -338,7 +338,11 @@ func (s *Server) sweepDeletedFolders(phase context.Context, c *cursor[string], e
 func (s *Server) collectGarbage(phase, ctx context.Context, d *deletePass) error {
 	return sweep(phase, &s.cursors.garbage,
 		func(after, until string) ([]string, error) {
-			return s.Meta.garbagePage(phase, after, until, s.Meta.garbageBatch())
+			limit := s.Meta.garbageBatch()
+			if _, ok := s.Blobs.(BlobBatchDeleteStore); ok {
+				limit = min(limit, 64)
+			}
+			return s.Meta.garbagePage(phase, after, until, limit)
 		},
 		func(id string) string { return id },
 		func(page []string) error {
@@ -390,6 +394,8 @@ func (s *Server) collectGarbageBatch(phase, ctx context.Context, folder string, 
 		return nil
 	}
 	drop := []string{}
+	batch, useBatch := s.Blobs.(BlobBatchDeleteStore)
+	var ids []string
 	for _, key := range keys {
 		if d.paused || phase.Err() != nil {
 			break
@@ -399,8 +405,30 @@ func (s *Server) collectGarbageBatch(phase, ctx context.Context, folder string, 
 		if !ok || s.garbageHeld(g) {
 			continue
 		}
+		if useBatch {
+			ids = append(ids, key[33:])
+			continue
+		}
 		if d.remove(phase, func(c context.Context) error { return s.Blobs.Delete(c, folder, key[33:]) }) {
 			drop = append(drop, key)
+		}
+	}
+	if len(ids) != 0 && phase.Err() == nil {
+		requested := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			requested[id] = true
+		}
+		deleted, err := batch.DeleteBlobs(phase, folder, ids)
+		for _, id := range deleted {
+			if requested[id] {
+				drop = append(drop, folder+"/"+id)
+				delete(requested, id)
+			}
+		}
+		d.deleted += len(drop)
+		if err != nil && (phase.Err() == nil || d.deleted == 0) {
+			d.add(err)
+			d.paused = d.paused || providerUnavailable(err)
 		}
 	}
 	if len(drop) == 0 {
@@ -460,7 +488,7 @@ func (s *Server) collectTombstones(phase, ctx context.Context, d *deletePass) er
 				}
 				s.cursors.tombstones.set(t.tombstoneKey)
 				if !d.remove(phase, func(c context.Context) error {
-					_, e := bounded(c, func(c context.Context) (struct{}, error) { return struct{}{}, s.Blobs.Delete(c, t.folder, t.blob) })
+					_, e := bounded(c, s, func(c context.Context) (struct{}, error) { return struct{}{}, s.Blobs.Delete(c, t.folder, t.blob) })
 					return e
 				}) {
 					continue

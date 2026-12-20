@@ -135,7 +135,7 @@ func (s *Server) commitSizes(ctx context.Context, p Principal, id string, mut []
 				blob := tickets[i].BlobID
 				n, e := int64(0), sizing.Err()
 				if e == nil {
-					n, e = bounded(sizing, func(c context.Context) (int64, error) { return s.Blobs.Size(c, id, blob) })
+					n, e = bounded(sizing, s, func(c context.Context) (int64, error) { return s.Blobs.Size(c, id, blob) })
 				}
 				if e != nil && !errors.Is(e, os.ErrNotExist) {
 					// The batch can't commit now, so the rest need no answer.
@@ -158,7 +158,7 @@ func (s *Server) commitSizes(ctx context.Context, p Principal, id string, mut []
 // blob stands: this body is read to its exact end, so the sender finishes, and
 // dropped.
 func (s *Server) uploadAgain(ctx context.Context, p Principal, id string, t Ticket, r io.Reader) error {
-	guard := &renewingReader{r: r, renew: func() error { return s.renew(ctx, p, id, t.ID) }}
+	guard := &renewingReader{r: r, now: s.now, renew: func() error { return s.renew(ctx, p, id, t.ID) }}
 	n, e := io.Copy(io.Discard, &exactReader{r: guard, left: t.SealedSize})
 	if e != nil {
 		return e

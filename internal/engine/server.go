@@ -19,6 +19,9 @@ type Server struct {
 	ReservationTTL time.Duration
 	Now            func() time.Time
 	wakes          *notifications
+	creationKey    FolderKey
+	hookWorkers    chan struct{}
+	FolderAccess   func(context.Context, Principal, []string) (map[string]bool, error)
 	// MaintenanceError, when set, receives each failed maintenance pass.
 	MaintenanceError func(error)
 	// phase bounds one phase of a pass; tests end it themselves.
@@ -37,9 +40,13 @@ type Server struct {
 }
 
 func NewServer(meta MetaStore, blobs BlobStore) *Server {
-	s := &Server{Meta: meta, Blobs: blobs, ReservationTTL: 5 * time.Minute, Now: time.Now, wakes: newNotifications(), waitDeadline: 25 * time.Second, phase: maintenancePhase, TombstoneTTL: 30 * 24 * time.Hour, writerID: randomID()}
+	s := &Server{Meta: meta, Blobs: blobs, ReservationTTL: 5 * time.Minute, Now: time.Now, wakes: newNotifications(), waitDeadline: 25 * time.Second, phase: maintenancePhase, TombstoneTTL: 30 * 24 * time.Hour, writerID: randomID(), hookWorkers: make(chan struct{}, 64)}
 	if source, ok := meta.(NotificationSource); ok {
 		s.wakes = source.Notifications()
+	}
+	s.creationKey = s.wakes.creationKey
+	if store, ok := meta.(interface{ creationKey() FolderKey }); ok {
+		s.creationKey = store.creationKey()
 	}
 	return s
 }
@@ -64,7 +71,7 @@ func access(m *Metadata, p Principal, id string, write, owner bool) (FolderRecor
 
 func (s *Server) stampLease(t *Ticket) {
 	if t.Writing {
-		t.Lease = t.Expires
+		t.Lease = later(t.Expires, s.now().Add(streamLeaseFloor))
 		if t.Writer == "" {
 			t.Writer = s.writerID
 		}
@@ -84,7 +91,11 @@ func (s *Server) now() time.Time {
 	}
 	return time.Now()
 }
-func (s *Server) notify(id string) { s.wakes.notify(id) }
+func (s *Server) notify(id string) {
+	if _, ok := s.Meta.(interface{ publishesNotifications() }); !ok {
+		s.wakes.notify(id)
+	}
+}
 
 // SetMaxWaitsPerPrincipal raises or lowers the long-poll cap for every
 // principal on this authority. Zero restores the default.
@@ -109,7 +120,7 @@ func (s *Server) quota(ctx context.Context, p Principal) (Quota, error) {
 	if s.Quotas == nil {
 		return Quota{}, nil
 	}
-	q, e := bounded(ctx, func(c context.Context) (Quota, error) { return s.Quotas.Quota(c, p) })
+	q, e := bounded(ctx, s, func(c context.Context) (Quota, error) { return s.Quotas.Quota(c, p) })
 	if e == nil && (q.MaxTotalBytes < 0 || q.MaxFolders < 0 || q.MaxFileBytes < 0 || q.MaxFiles < 0) {
 		e = ErrInvalid
 	}
@@ -489,14 +500,7 @@ func (s *Server) Upload(ctx context.Context, p Principal, id string, provided Ti
 	// claimed is the lease of a direct claim this upload took over. Its URL
 	// may still write until then, so the blob keeps that lease.
 	var claimed time.Time
-	e = s.transaction(ctx, p, id, false, func(m *Metadata) error {
-		if _, e := access(m, p, id, true, false); e != nil {
-			return e
-		}
-		v, ok := m.Tickets[t.ID]
-		if !ok || v.Principal != p || v.FolderID != id || v.AuthEpoch != m.Folders[id].AuthEpoch {
-			return ErrDenied
-		}
+	update := func(v *Ticket) error {
 		if !v.Expires.After(s.now()) {
 			return ErrExpired
 		}
@@ -510,16 +514,34 @@ func (s *Server) Upload(ctx context.Context, p Principal, id string, provided Ti
 		}
 		v.Writing = true
 		v.Writer = s.writerID
-		// A taken-over claim keeps its longer lease: renewal acts on Expires,
-		// which that claim set as far out, so a shorter lease would lapse.
-		v.Lease = later(claimed, s.now().Add(s.reservationTTL()))
-		m.Tickets[t.ID] = v
+		v.Lease = later(claimed, s.now().Add(max(s.reservationTTL(), streamLeaseFloor)))
 		return nil
-	})
+	}
+	checked := s.now()
+	pg, fast := s.Meta.(*PostgresMetaStore)
+	if fast {
+		e = pg.updateUploadTicket(ctx, p, id, t.ID, update)
+	} else {
+		e = s.transaction(ctx, p, id, false, func(m *Metadata) error {
+			if _, e := access(m, p, id, true, false); e != nil {
+				return e
+			}
+			v, ok := m.Tickets[t.ID]
+			if !ok || v.Principal != p || v.FolderID != id || v.AuthEpoch != m.Folders[id].AuthEpoch {
+				return ErrDenied
+			}
+			if e := update(&v); e != nil {
+				return e
+			}
+			m.Tickets[t.ID] = v
+			return nil
+		})
+	}
+
 	if e != nil {
 		return e
 	}
-	guard := &renewingReader{r: r, renew: func() error { return s.renew(ctx, p, id, t.ID) }}
+	guard := &renewingReader{r: r, now: s.now, checked: checked, renew: func() error { return s.renew(ctx, p, id, t.ID) }}
 	n, putErr := s.Blobs.Put(ctx, id, t.BlobID, &exactReader{r: guard, left: t.SealedSize})
 	if putErr == nil && n != t.SealedSize {
 		putErr = ErrInvalid
@@ -528,28 +550,41 @@ func (s *Server) Upload(ctx context.Context, p Principal, id string, provided Ti
 	// revocation/cancellation must still be able to finish durable cleanup.
 	finishCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	acknowledge := func(v *Ticket) error {
+		if !v.Writing && !v.Expires.After(s.now()) {
+			return ErrExpired
+		}
+		v.Uploaded = true
+		v.Writing = false
+		expires := s.now().Add(s.reservationTTL())
+		if !v.Expires.After(expires) {
+			v.Expires = expires
+		}
+		if claimed.After(s.now()) {
+			v.Writer, v.Lease = directWriter, claimed
+		}
+		return nil
+	}
+	if fast && putErr == nil {
+		err := pg.updateUploadTicket(finishCtx, p, id, t.ID, acknowledge)
+		if err == nil {
+			return ctx.Err()
+		}
+		if !errors.Is(err, ErrDenied) && !errors.Is(err, ErrExpired) {
+			return err
+		}
+		// An invalidated upload may have become garbage during publication.
+		// Settle its charge and lease in the general accounting transaction.
+	}
 	finishCtx = context.WithValue(finishCtx, scopeKey{}, Scope{Folder: id, NoFiles: true, Tickets: []string{t.ID}, Garbage: []string{id + "/" + t.BlobID}})
 	ack := s.Meta.Transaction(finishCtx, func(m *Metadata) error {
 		v, ok := m.Tickets[t.ID]
 		_, authorized := access(m, p, id, true, false)
-		// Bytes are already stored. A transfer that consumed its window still
-		// needs one reservation for the commit that follows this acknowledgment.
-		if ok && authorized == nil && v.Principal == p && v.AuthEpoch == m.Folders[id].AuthEpoch && putErr == nil && (v.Expires.After(s.now()) || v.Writing) {
-			v.Uploaded = true
-			v.Writing = false
-			ttl := s.ReservationTTL
-			if ttl <= 0 {
-				ttl = 5 * time.Minute
-			}
-			if !v.Expires.After(s.now().Add(ttl)) {
-				v.Expires = s.now().Add(ttl)
-			}
-			if claimed.After(s.now()) {
-				v.Writer, v.Lease = directWriter, claimed
-			}
+		if ok && authorized == nil && v.Principal == p && v.AuthEpoch == m.Folders[id].AuthEpoch && putErr == nil && acknowledge(&v) == nil {
 			m.Tickets[t.ID] = v
 			return nil
 		}
+
 		if ok {
 			s.retireTicket(m, v)
 			delete(m.Tickets, t.ID)
@@ -833,7 +868,7 @@ func (s *Server) Download(ctx context.Context, p Principal, id, blob string) (io
 	if e != nil {
 		return nil, e
 	}
-	return &checkedReadCloser{checkedReader{r, func() error { return s.blobAccess(ctx, p, id, blob) }}, r}, nil
+	return &checkedReadCloser{checkedReader{r: r, ctx: ctx, check: func() error { return s.blobAccess(ctx, p, id, blob) }}, r}, nil
 }
 
 // DownloadURLs authorizes the entire request before issuing bearer URLs.
@@ -841,12 +876,20 @@ func (s *Server) DownloadURLs(ctx context.Context, p Principal, id string, blobs
 	if len(blobs) > 256 {
 		return nil, ErrInvalid
 	}
-	if _, e := s.GetFolder(ctx, p, id); e != nil {
-		return nil, e
-	}
-	for _, blob := range blobs {
-		if e := s.blobAccess(ctx, p, id, blob); e != nil {
+	if store, ok := s.Meta.(interface {
+		liveBlobs(context.Context, Principal, string, []string) error
+	}); ok {
+		if err := store.liveBlobs(ctx, p, id, blobs); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, e := s.GetFolder(ctx, p, id); e != nil {
 			return nil, e
+		}
+		for _, blob := range blobs {
+			if e := s.blobAccess(ctx, p, id, blob); e != nil {
+				return nil, e
+			}
 		}
 	}
 	urls := make([]string, len(blobs))
@@ -861,13 +904,26 @@ func (s *Server) DownloadURLs(ctx context.Context, p Principal, id string, blobs
 }
 
 type checkedReader struct {
-	r     io.Reader
-	check func() error
+	r       io.Reader
+	ctx     context.Context
+	check   func() error
+	checked time.Time
+	failure error
 }
 
 func (r *checkedReader) Read(p []byte) (int, error) {
-	if e := r.check(); e != nil {
+	if e := r.ctx.Err(); e != nil {
 		return 0, e
+	}
+	if r.failure != nil {
+		return 0, r.failure
+	}
+	if r.check != nil && time.Since(r.checked) >= streamCheckInterval {
+		r.failure = r.check()
+		r.checked = time.Now()
+		if r.failure != nil {
+			return 0, r.failure
+		}
 	}
 	return r.r.Read(p)
 }

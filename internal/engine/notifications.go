@@ -6,9 +6,10 @@ import "sync"
 type folderWake struct {
 	ch   chan struct{}
 	refs int
+	subs map[*multiWait]struct{}
 }
 type notifications struct {
-	creationKey FolderKey
+	creationKey FolderKey // used by stores without a durable key
 	publication sync.RWMutex
 	running     bool
 	active      map[string]bool
@@ -33,7 +34,13 @@ func (n *notifications) setMaxWaits(limit int) {
 	n.mu.Unlock()
 }
 
+type multiWait struct{ wake chan struct{} }
+
 func (n *notifications) acquire(p Principal, id string) (func(), error) {
+	return n.acquireFolders(p, []FolderWait{{Folder: id}}, nil)
+}
+
+func (n *notifications) acquireFolders(p Principal, waits []FolderWait, sub *multiWait) (func(), error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	key := principalKey(p)
@@ -41,12 +48,20 @@ func (n *notifications) acquire(p Principal, id string) (func(), error) {
 		return nil, ErrWaitLimit
 	}
 	n.principals[key]++
-	w := n.folders[id]
-	if w == nil {
-		w = &folderWake{ch: make(chan struct{})}
-		n.folders[id] = w
+	for _, wait := range waits {
+		w := n.folders[wait.Folder]
+		if w == nil {
+			w = &folderWake{ch: make(chan struct{})}
+			n.folders[wait.Folder] = w
+		}
+		w.refs++
+		if sub != nil {
+			if w.subs == nil {
+				w.subs = make(map[*multiWait]struct{})
+			}
+			w.subs[sub] = struct{}{}
+		}
 	}
-	w.refs++
 	return func() {
 		n.mu.Lock()
 		defer n.mu.Unlock()
@@ -54,10 +69,15 @@ func (n *notifications) acquire(p Principal, id string) (func(), error) {
 		if n.principals[key] == 0 {
 			delete(n.principals, key)
 		}
-		w.refs--
-		if w.refs == 0 {
-			delete(n.folders, id)
+		for _, wait := range waits {
+			w := n.folders[wait.Folder]
+			delete(w.subs, sub)
+			w.refs--
+			if w.refs == 0 {
+				delete(n.folders, wait.Folder)
+			}
 		}
+
 	}, nil
 }
 func (n *notifications) channel(id string) <-chan struct{} {
@@ -69,8 +89,7 @@ func (n *notifications) notify(id string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if w := n.folders[id]; w != nil {
-		close(w.ch)
-		w.ch = make(chan struct{})
+		w.notify()
 	}
 }
 
@@ -80,8 +99,18 @@ func (n *notifications) wakeAll() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for _, w := range n.folders {
-		close(w.ch)
-		w.ch = make(chan struct{})
+		w.notify()
+	}
+}
+
+func (w *folderWake) notify() {
+	close(w.ch)
+	w.ch = make(chan struct{})
+	for sub := range w.subs {
+		select {
+		case sub.wake <- struct{}{}:
+		default:
+		}
 	}
 }
 

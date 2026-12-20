@@ -4,6 +4,7 @@ import (
 	"path"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -32,11 +33,7 @@ const watchedRescanInterval = time.Hour
 // The monotonic clock pauses while the computer sleeps; the wall clock does not.
 const lateWake = time.Minute
 
-// watchedPath is one path a watcher event names, relative to the root.
-type watchedPath struct {
-	Rel string
-	Dir bool
-}
+type watchedPath = WatchedPath
 
 // localState is what the watcher vouches for. Guarded by mu.
 type localState struct {
@@ -70,24 +67,46 @@ func (r *Replica) start() {
 // watch starts a watcher on the root. Without one that vouches for the tree,
 // it is rescanned every RescanInterval.
 func (r *Replica) watch() {
-	// A stream can die as soon as it starts. Publish its initial status
-	// before the failure callback changes it to polling.
-	installed := make(chan struct{})
-	closeWatch, kind, e := watchDirectory(r.ctx, r.dir, r.noteLocalChange, func() {
-		<-installed
-		r.watchFailed()
-	})
+	var mu sync.Mutex
+	installed, failed := false, false
+	onFailure := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		failed = true
+		if installed {
+			r.watchFailed()
+		}
+	}
+	var stop func()
+	var e error
+	kind := "external"
+	vouches := false
+	if r.opts.Watcher != nil {
+		stop, vouches, e = r.opts.Watcher.Watch(r.dir, r.noteLocalChange, onFailure)
+	} else {
+		stop, kind, e = watchDirectory(r.ctx, r.dir, r.noteLocalChange, onFailure)
+		vouches = watcherVouches && kind != "polling"
+	}
 	if e != nil {
 		r.addError(e)
-		kind = "polling"
+		if stop != nil {
+			stop()
+			stop = nil
+		}
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	r.mu.Lock()
-	r.watcherClose = closeWatch
+	r.watcherClose = stop
 	r.status.Watcher = kind
-	r.local.watching = watcherVouches && kind != "polling"
+	r.local.watching = vouches
 	r.local.settled = false
 	r.mu.Unlock()
-	close(installed)
+	installed = true
+	if failed || e != nil {
+		r.watchFailed()
+	}
+
 }
 
 // A lost batch needs one scan. A dead stream needs that scan and every

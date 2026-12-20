@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -19,7 +20,8 @@ import (
 type Authenticator func(*http.Request) (Principal, error)
 type WireRequest struct {
 	Op, Folder, Ticket, Blob string
-	Blobs                    []string `json:",omitempty"`
+	Blobs                    []string     `json:",omitempty"`
+	Waits                    []FolderWait `json:",omitempty"`
 	Spec                     FolderSpec
 	Grantee                  Principal
 	Role                     Role
@@ -42,8 +44,10 @@ type wireResponse struct {
 	Ticket    Ticket
 	Delta     Delta
 	Version   uint64
-	URLs      []string `json:",omitempty"`
-	URL       string   `json:",omitempty"`
+	Versions  []FolderVersion `json:",omitempty"`
+	DirectMin int64           `json:",omitempty"`
+	URLs      []string        `json:",omitempty"`
+	URL       string          `json:",omitempty"`
 	// Headers and Window (milliseconds) come with an upload_url answer.
 	Headers http.Header `json:",omitempty"`
 	Window  int64       `json:",omitempty"`
@@ -53,6 +57,10 @@ type wireResponse struct {
 func encodeError(e error) *wireError {
 	if e == nil {
 		return nil
+	}
+	var accessErr folderAccessError
+	if errors.As(e, &accessErr) {
+		return &wireError{Code: "internal"}
 	}
 	var l *LimitError
 	if errors.As(e, &l) {
@@ -142,11 +150,15 @@ func DecodeWire(r io.Reader, v any) error {
 	if !validJSONString(b) {
 		return ErrInvalid
 	}
-	return decodeJSON(bytes.NewReader(b), v)
+	return decodeRequest(bytes.NewReader(b), v)
 }
-func decodeJSON(r io.Reader, v any) error {
+func decodeRequest(r io.Reader, v any) error {
 	d := json.NewDecoder(r)
 	d.DisallowUnknownFields()
+	return decodeJSON(d, v)
+}
+
+func decodeJSON(d *json.Decoder, v any) error {
 	if e := d.Decode(v); e != nil {
 		return ErrInvalid
 	}
@@ -156,6 +168,17 @@ func decodeJSON(r io.Reader, v any) error {
 	}
 	return nil
 }
+func clientTolerant(r *http.Request) bool {
+	for _, header := range r.Header.Values("Drivesync-Features") {
+		for _, feature := range strings.Split(header, ",") {
+			if strings.TrimSpace(feature) == "tolerant" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Server) Handler(auth Authenticator) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -210,6 +233,9 @@ func (s *Server) Handler(auth Authenticator) http.Handler {
 				out.Folder, e = c.GetFolder(r.Context(), req.Folder)
 			case "reserve":
 				out.Ticket, e = c.Reserve(r.Context(), req.Folder, req.Upload)
+				if store, ok := s.Blobs.(BlobDirectUploadMinStore); ok && e == nil && clientTolerant(r) {
+					out.DirectMin = store.DirectUploadMin()
+				}
 			case "cancel":
 				e = c.CancelUpload(r.Context(), req.Folder, req.Ticket)
 			case "upload_url":
@@ -226,6 +252,10 @@ func (s *Server) Handler(auth Authenticator) http.Handler {
 				out.URLs, e = c.DownloadURLs(r.Context(), req.Folder, req.Blobs)
 			case "snapshot":
 				out.Version, out.URL, e = c.Snapshot(r.Context(), req.Folder)
+			case "wait_many":
+				ctx, cancel := context.WithTimeout(r.Context(), s.waitDeadline)
+				out.Versions, e = s.waitMany(ctx, r.Context(), p, req.Waits)
+				cancel()
 			case "wait":
 				ctx, cancel := context.WithTimeout(r.Context(), s.waitDeadline)
 				out.Version, e = c.Wait(ctx, req.Folder, req.After)
@@ -276,6 +306,8 @@ type HTTPClient struct {
 	Headers          http.Header
 	MaxResponseBytes int64
 	direct           directGate
+	directMin        atomic.Int64
+	waits            waitHub
 }
 
 func NewHTTPClient(base string, headers http.Header) *HTTPClient {
@@ -293,6 +325,7 @@ func (c *HTTPClient) request(ctx context.Context, method, path string, body io.R
 	if r.Header == nil {
 		r.Header = make(http.Header)
 	}
+	r.Header.Set("Drivesync-Features", "tolerant")
 	if path == "/rpc" {
 		r.Header.Set("Content-Type", "application/json")
 	}
@@ -361,6 +394,9 @@ func (c *HTTPClient) GetFolder(x context.Context, id string) (Folder, error) {
 }
 func (c *HTTPClient) Reserve(x context.Context, id string, r UploadRequest) (Ticket, error) {
 	v, e := c.rpc(x, WireRequest{Op: "reserve", Folder: id, Upload: r})
+	if e == nil {
+		c.directMin.Store(v.DirectMin)
+	}
 	return v.Ticket, e
 }
 func (c *HTTPClient) CancelUpload(x context.Context, id, tid string) error {
@@ -442,7 +478,7 @@ func validJSONString(b []byte) bool {
 	}
 	return true
 }
-func (c *HTTPClient) Wait(x context.Context, id string, v uint64) (uint64, error) {
+func (c *HTTPClient) waitSingle(x context.Context, id string, v uint64) (uint64, error) {
 	r, e := c.rpc(x, WireRequest{Op: "wait", Folder: id, After: v})
 	return r.Version, e
 }
@@ -452,6 +488,9 @@ func (c *HTTPClient) Wait(x context.Context, id string, v uint64) (uint64, error
 func (c *HTTPClient) Upload(x context.Context, id string, t Ticket, body io.Reader) error {
 	if !validID(id) || !validID(t.ID) {
 		return ErrDenied
+	}
+	if t.SealedSize < c.directMin.Load() {
+		return c.uploadThrough(x, id, t, body)
 	}
 	return uploadDirect(x, &c.direct, t, body,
 		func() (DirectUpload, error) { return c.UploadURL(x, id, t) },
@@ -522,9 +561,9 @@ func (c *HTTPClient) decodeResponse(r io.Reader, v any) error {
 		maximum = 64 << 20
 	}
 	if maximum < 0 {
-		return decodeJSON(r, v)
+		return decodeJSON(json.NewDecoder(r), v)
 	}
-	return decodeJSON(&responseLimit{r, maximum}, v)
+	return decodeJSON(json.NewDecoder(&responseLimit{r, maximum}), v)
 }
 
 type responseLimit struct {

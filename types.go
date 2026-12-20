@@ -99,10 +99,19 @@ type Folder struct {
 	Usage             Usage
 }
 
+// WatchedPath identifies a changed path relative to the replica root.
+type WatchedPath = engine.WatchedPath
+
+// Watcher supplies local filesystem changes. A nil batch asks for a whole-tree
+// scan. failed switches to polling. stop stops the stream and its callbacks.
+// Set vouches when the stream covers the whole tree and reports lost events.
+type Watcher = engine.Watcher
+
 // Options configures a local replica. StateDir must be dedicated and outside
 // all synced trees; its default is a folder/root directory in the user's cache.
 // Manual disables automatic sync; Sync remains available explicitly.
 type Options struct {
+	Watcher        Watcher
 	Name, StateDir string
 	// RescanInterval is how often a replica rescans its whole tree while no
 	// watcher vouches for it (none started, or one with known gaps, as on

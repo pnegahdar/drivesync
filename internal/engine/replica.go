@@ -25,7 +25,20 @@ import (
 	"github.com/zeebo/blake3"
 )
 
+// WatchedPath identifies a changed path relative to the replica root.
+type WatchedPath struct {
+	Rel string
+	Dir bool
+}
+
+// Watcher supplies local filesystem changes. A nil batch asks for a whole-tree
+// scan. failed switches to polling. stop stops the stream and its callbacks.
+type Watcher interface {
+	Watch(root string, changed func([]WatchedPath), failed func()) (stop func(), vouches bool, err error)
+}
+
 type Options struct {
+	Watcher                                 Watcher
 	Name, StateDir                          string
 	Debounce, RescanInterval, RetryInterval time.Duration
 	Ignore                                  []string
