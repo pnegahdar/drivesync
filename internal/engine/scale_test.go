@@ -17,36 +17,36 @@ import (
 // no content blob: an on-demand attach must never try downloading any of them.
 func seedScaleRows(t testing.TB, s *Server, f Folder, k FolderKey, dirs, files int) int {
 	t.Helper()
-	count := 0
+	// Encrypt the fixture before entering the metadata transaction. Under
+	// the race detector, building 100k rows can otherwise outlast Postgres's
+	// idle transaction limit before the first INSERT.
+	crypto := newFolderCrypto(k, f.ID)
+	rows := make(map[string]Row, dirs*(files+1))
+	add := func(p string, directory bool) {
+		t.Helper()
+		pid, err := crypto.pathID(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta := FileMetadata{Path: p, BlobID: randomID(), Hash: strings.Repeat("a", 64), Size: 10, Mode: 0644, Directory: directory}
+		if directory {
+			meta.Hash, meta.Size, meta.Mode = "directory", 0, 0755
+		}
+		sealed, err := crypto.sealMetadata(pid, meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows[pid] = Row{FolderID: f.ID, PathID: pid, BlobID: meta.BlobID, Metadata: sealed, Version: 1, SealedSize: SealedSize(meta.Size)}
+	}
+	for d := 0; d < dirs; d++ {
+		parent := fmt.Sprintf("folder%03d", d)
+		add(parent, true)
+		for n := 0; n < files; n++ {
+			add(fmt.Sprintf("%s/file%06d", parent, n), false)
+		}
+	}
 	e := s.Meta.Transaction(context.Background(), func(m *Metadata) error {
-		add := func(p string, directory bool) error {
-			pid, e := PathID(k, f.ID, p)
-			if e != nil {
-				return e
-			}
-			meta := FileMetadata{Path: p, BlobID: randomID(), Hash: strings.Repeat("a", 64), Size: 10, Mode: 0644, Directory: directory}
-			if directory {
-				meta.Hash, meta.Size, meta.Mode = "directory", 0, 0755
-			}
-			sealed, e := SealMetadata(k, f.ID, pid, meta)
-			if e != nil {
-				return e
-			}
-			m.Files[f.ID][pid] = Row{FolderID: f.ID, PathID: pid, BlobID: meta.BlobID, Metadata: sealed, Version: 1, SealedSize: SealedSize(meta.Size)}
-			count++
-			return nil
-		}
-		for d := 0; d < dirs; d++ {
-			parent := fmt.Sprintf("folder%03d", d)
-			if e := add(parent, true); e != nil {
-				return e
-			}
-			for n := 0; n < files; n++ {
-				if e := add(fmt.Sprintf("%s/file%06d", parent, n), false); e != nil {
-					return e
-				}
-			}
-		}
+		m.Files[f.ID] = rows
 		folder := m.Folders[f.ID]
 		folder.Folder.Version = 1
 		m.Folders[f.ID] = folder
@@ -55,7 +55,7 @@ func seedScaleRows(t testing.TB, s *Server, f Folder, k FolderKey, dirs, files i
 	if e != nil {
 		t.Fatal(e)
 	}
-	return count
+	return len(rows)
 }
 
 // DRIVESYNC_MEASURE=1 runs every timing shape; normal suites retain the
@@ -141,6 +141,9 @@ func TestOnDemandScale(t *testing.T) {
 				}
 				if counter.rows.Load() != wantRows {
 					t.Fatal(counter.rows.Load(), wantRows)
+				}
+				if r.metadataOpens != int64(n) {
+					t.Fatalf("%d metadata opens for %d rows (snapshot %v)", r.metadataOpens, n, snapshot)
 				}
 				t.Logf("snapshot=%v attach=%s rows=%d physical_placeholders=%d remote_only=%d collapsed=%d Changes_rows=%d", snapshot, elapsed, n, physical, remote, len(r.collapsed), counter.rows.Load())
 				if e = r.Close(); e != nil {

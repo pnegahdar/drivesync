@@ -363,6 +363,11 @@ func (s *Server) ListFolders(ctx context.Context, p Principal) ([]Folder, error)
 	return out, e
 }
 func (s *Server) GetFolder(ctx context.Context, p Principal, id string) (Folder, error) {
+	if store, ok := s.Meta.(interface {
+		getFolder(context.Context, Principal, string) (Folder, error)
+	}); ok {
+		return store.getFolder(ctx, p, id)
+	}
 	ctx = context.WithValue(ctx, ticketIDsKey{}, []string{})
 	ctx = context.WithValue(ctx, garbageIDsKey{}, []string{})
 	ctx = context.WithValue(ctx, noFilesKey{}, true)

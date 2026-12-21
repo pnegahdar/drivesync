@@ -7,7 +7,7 @@ import (
 
 // A Full pull replaces pending state with the current snapshot. Missing indexed
 // paths get synthetic deletes with base zero, accepted below the horizon.
-func (r *Replica) reconcileFull(d *Delta) {
+func (r *Replica) reconcileFull(d *Delta) error {
 	present := map[string]Row{}
 	r.tombstones = map[string]uint64{}
 	if _, e := r.db.Exec("DELETE FROM tombstones"); e != nil {
@@ -27,24 +27,24 @@ func (r *Replica) reconcileFull(d *Delta) {
 			}
 		}
 	}
+	var entries []IndexEntry
 	for p, i := range r.index {
-		pid, _ := PathID(r.key, r.folder, p)
+		pid, _ := r.crypto.pathID(p)
 		if _, ok := present[pid]; ok {
 			continue
 		}
 		if i.Deleted {
 			i.Version = 0
-			if e := r.save(i); e != nil {
-				r.addError(e)
-			}
+			entries = append(entries, i)
 			continue
 		}
 		d.Rows = append(d.Rows, Row{FolderID: r.folder, PathID: pid, Deleted: true})
 	}
+	return r.saveEntries(entries)
 }
 
 // Only known junk is disposable. Ignored user content is always retained.
-func (r *Replica) removeIgnored(dir string, patterns []string) error {
+func (r *Replica) removeIgnored(dir string) error {
 	if e := r.safe(dir); e != nil {
 		return e
 	}

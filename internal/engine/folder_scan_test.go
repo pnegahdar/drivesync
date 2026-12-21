@@ -268,7 +268,13 @@ func TestIgnoreRulesChangeWalks(t *testing.T) {
 	r := attachClocked(t, client(owner), f, k, dir)
 	r.settle()
 	scans := r.scans.Load()
-	writeTreeFile(t, filepath.Join(dir, ".drivesyncignore"), "file1\n")
+	// Publish the new rules in one filesystem operation. An in-place create
+	// and write can reach the watcher in separate batches on a busy host.
+	staged := filepath.Join(filepath.Dir(dir), "new-ignore")
+	writeTreeFile(t, staged, "file1\n")
+	if err := os.Rename(staged, filepath.Join(dir, ".drivesyncignore")); err != nil {
+		t.Fatal(err)
+	}
 	r.settle()
 	if got := r.scans.Load() - scans; got != 1 {
 		t.Fatalf("new rules cost %d whole scans", got)

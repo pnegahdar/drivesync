@@ -91,11 +91,8 @@ func (s *Server) commitSizes(ctx context.Context, p Principal, id string, mut []
 	if len(ids) == 0 || !validBatch(mut) {
 		return nil, nil
 	}
-	scoped := context.WithValue(ctx, noFilesKey{}, true)
-	scoped = context.WithValue(scoped, ticketIDsKey{}, ids)
-	scoped = context.WithValue(scoped, garbageIDsKey{}, []string{})
 	var tickets []Ticket
-	e := s.read(scoped, p, id, func(m *Metadata) error {
+	selectTickets := func(m *Metadata) error {
 		tickets = nil
 		f, e := access(m, p, id, true, false)
 		if e != nil {
@@ -117,7 +114,16 @@ func (s *Server) commitSizes(ctx context.Context, p Principal, id string, mut []
 		}
 		tickets = found
 		return nil
-	})
+	}
+	var e error
+	if pg, ok := s.Meta.(*PostgresMetaStore); ok {
+		e = pg.readCommitTickets(ctx, p, id, ids, selectTickets)
+	} else {
+		scoped := context.WithValue(ctx, noFilesKey{}, true)
+		scoped = context.WithValue(scoped, ticketIDsKey{}, ids)
+		scoped = context.WithValue(scoped, garbageIDsKey{}, []string{})
+		e = s.read(scoped, p, id, selectTickets)
+	}
 	if e != nil {
 		return nil, e
 	}

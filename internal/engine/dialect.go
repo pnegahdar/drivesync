@@ -106,55 +106,49 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, post
 			q = "SELECT folder || '/' || principal,data FROM grants"
 		}
 		var args []any
-		selectBlobs := func(blobs []string) {
-			if len(blobs) == 0 {
-				q += " AND FALSE"
-				return
-			}
-			q += " AND " + blobColumn + " IN (" + strings.TrimSuffix(strings.Repeat("?,", len(blobs)), ",") + ")"
-			for _, blob := range blobs {
-				args = append(args, blob)
+		appendFilter := func(column string, values []string) {
+			q += " AND " + column + " IN (" + strings.TrimSuffix(strings.Repeat("?,", len(values)), ",") + ")"
+			for _, value := range values {
+				args = append(args, value)
 			}
 		}
-		if scope, ok := ctx.Value(scopeKey{}).(Scope); ok {
+		if scoped {
 			m.filesLoaded = !scope.NoFiles && scope.Paths == nil && scope.Blobs == nil
-			filter := "id=?"
-			args = []any{scope.Folder}
-			if scope.Folder == "" {
-				if scope.Create {
-					filter = "FALSE"
-					args = nil
-				} else if scope.Principal.valid() {
-					filter = `id IN (SELECT folder FROM grants WHERE principal=?)`
-					args = []any{principalKey(scope.Principal)}
-				} else {
-					// Maintenance reads every folder. An empty principal is not a grant lookup.
-					filter = "TRUE"
-					args = nil
+			switch {
+			case scope.Folder != "":
+				column := "folder"
+				if table == "folders" {
+					column = "id"
 				}
+				q += " WHERE " + column + "=?"
+				args = []any{scope.Folder}
+			case scope.Create:
+				// Create reads no existing folder or child rows.
+				if table == "tickets" && (scope.Tickets != nil || scope.TicketPaths != nil || scope.Blobs != nil) ||
+					table == "garbage" && scope.Garbage != nil {
+					m.transfersPartial = true
+				}
+				continue
+			case scope.Principal.valid():
+				column := "folder"
+				if table == "folders" {
+					column = "id"
+				}
+				q += " WHERE " + column + " IN (SELECT folder FROM grants WHERE principal=?)"
+				args = []any{principalKey(scope.Principal)}
+			default:
+				q += " WHERE TRUE"
 			}
-			if scope.NoFiles && table == "files" {
-				q += " WHERE FALSE"
-				args = nil
-			} else if table == "folders" {
-				q += " WHERE " + filter
-			} else if table == "files" {
-				q += " WHERE folder IN (SELECT id FROM folders WHERE " + filter + ")"
+			if table == "files" {
+				if scope.NoFiles || scope.Paths != nil && len(scope.Paths) == 0 || scope.Blobs != nil && len(scope.Blobs) == 0 {
+					continue
+				}
 				if scope.Paths != nil {
-					if len(scope.Paths) == 0 {
-						q += " AND FALSE"
-					} else {
-						q += " AND path IN (" + strings.TrimSuffix(strings.Repeat("?,", len(scope.Paths)), ",") + ")"
-						for _, p := range scope.Paths {
-							args = append(args, p)
-						}
-					}
+					appendFilter("path", scope.Paths)
 				}
 				if scope.Blobs != nil {
-					selectBlobs(scope.Blobs)
+					appendFilter(blobColumn, scope.Blobs)
 				}
-			} else {
-				q += ` WHERE folder IN (SELECT id FROM folders WHERE ` + filter + ")"
 			}
 		}
 		if scoped && (table == "tickets" || table == "garbage") {
@@ -162,33 +156,31 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, post
 			if table == "garbage" {
 				ids = scope.Garbage
 			}
-			if table == "tickets" && scope.TicketPaths != nil && ids == nil {
-				m.transfersPartial = true
-				if len(scope.TicketPaths) == 0 {
-					q += " AND FALSE"
-				} else if postgres {
-					q += " AND (path = ANY(?) OR path = '')"
-					args = append(args, scope.TicketPaths)
-				} else {
-					q += " AND json_extract(data,'$.PathID') IN (" + strings.TrimSuffix(strings.Repeat("?,", len(scope.TicketPaths)), ",") + ")"
-					for _, pid := range scope.TicketPaths {
-						args = append(args, pid)
-					}
-				}
-			}
-			if table == "tickets" && scope.Blobs != nil && ids == nil {
-				m.transfersPartial = true
-				selectBlobs(scope.Blobs)
-			}
 			if ids != nil {
 				m.transfersPartial = true
 				if len(ids) == 0 {
-					q += " AND FALSE"
-				} else {
-					q += " AND id IN (" + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + ")"
-					for _, id := range ids {
-						args = append(args, id)
+					continue
+				}
+				appendFilter("id", ids)
+			} else if table == "tickets" {
+				if scope.TicketPaths != nil {
+					m.transfersPartial = true
+					if len(scope.TicketPaths) == 0 {
+						continue
 					}
+					if postgres {
+						q += " AND (path = ANY(?) OR path = '')"
+						args = append(args, scope.TicketPaths)
+					} else {
+						appendFilter("json_extract(data,'$.PathID')", scope.TicketPaths)
+					}
+				}
+				if scope.Blobs != nil {
+					m.transfersPartial = true
+					if len(scope.Blobs) == 0 {
+						continue
+					}
+					appendFilter(blobColumn, scope.Blobs)
 				}
 			}
 		}

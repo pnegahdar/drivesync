@@ -299,7 +299,7 @@ type dirStamp struct {
 // name inside their parent, without resolving the path again.
 type localScan struct {
 	r           *Replica
-	patterns    []string
+	patterns    *ignoreRules
 	prior, next map[string]scanHash
 	out         map[string]LocalFile
 	skipped     []string
@@ -364,6 +364,23 @@ func newScanScope(dirty map[string]bool, memo *scanMemo) *scanScope {
 		}
 	}
 	return &scanScope{dirty: dirty, ancestors: ancestors, memo: memo}
+}
+
+// recursiveParent reports whether a named ancestor covers the whole subtree.
+func (s *scanScope) recursiveParent(folded string) bool {
+	for folded != "." {
+		folded = path.Dir(folded)
+		if s.dirty[folded] {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *scanScope) includesFolder(local string) bool {
+	folded := foldPath(local)
+	_, named := s.dirty[folded]
+	return named || s.recursiveParent(folded)
 }
 
 // descends reports whether the scan reads folder local, whose inode is id:
@@ -495,7 +512,7 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 		}
 		// Every ancestor was descended, so none of them is ignored. An
 		// ignored folder isn't opened.
-		if r.ignoreOne(local, true, s.patterns) {
+		if s.patterns.ignoreOne(local, true) {
 			return nil
 		}
 		child, e := openChild(dir, name, info)
@@ -526,7 +543,7 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 		}
 		return s.walk(child, local)
 	}
-	if r.ignoreOne(local, false, s.patterns) {
+	if s.patterns.ignoreOne(local, false) {
 		return nil
 	}
 	mode := d.Type()
@@ -563,7 +580,7 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 // the scope names and carries the rest of the tree over from the scope's memo;
 // errScopeStale says the memo no longer fits and the caller scans the whole
 // tree. The caller owns scanBounds, placeholder state, and status.
-func (r *Replica) scanTree(patterns []string, prior, next map[string]scanHash, out map[string]LocalFile, scope *scanScope) (*localScan, error) {
+func (r *Replica) scanTree(patterns *ignoreRules, prior, next map[string]scanHash, out map[string]LocalFile, scope *scanScope) (*localScan, error) {
 	s := &localScan{r: r, patterns: patterns, prior: prior, next: next, out: out, rootDev: r.scanBounds.dev, seen: map[string]bool{}, listed: map[string]bool{}, ids: map[string]dirStamp{".": {}}, scope: scope, carried: map[string]bool{}}
 	if e := s.walk(r.root, "."); e != nil {
 		return s, e

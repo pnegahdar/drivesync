@@ -42,7 +42,7 @@ type localState struct {
 	settled  bool            // the last scan found nothing to do locally
 	whole    bool            // a change no folder names: lost events, the root, ignore rules or markers
 	dirty    map[string]bool // folded local paths of the folders whose entries changed since a scan began; true reads the whole subtree
-	rules    []string        // ignore rules of the last pass, for the watcher's filter
+	rules    *ignoreRules    // ignore rules of the last pass, for the watcher's filter
 }
 
 // localWork is what a background pass does with the tree.
@@ -162,7 +162,7 @@ func (r *Replica) noteLocalChange(paths []watchedPath) {
 		switch {
 		case wholeTreePath(p.Rel):
 			relevant, r.local.whole = true, true
-		case !r.ignore(p.Rel, p.Dir, r.local.rules):
+		case !r.local.rules.ignore(p.Rel, p.Dir):
 			relevant = true
 			if r.local.dirty == nil {
 				r.local.dirty = map[string]bool{}
@@ -207,7 +207,7 @@ func wholeTreePath(rel string) bool {
 // watchRules gives the watcher's filter the rules a pass is about to scan
 // with. A path they newly stop ignoring changed before that scan began, so the
 // scan sees it. The caller holds syncMu.
-func (r *Replica) watchRules(rules []string) {
+func (r *Replica) watchRules(rules *ignoreRules) {
 	r.mu.Lock()
 	r.local.rules = rules
 	r.mu.Unlock()

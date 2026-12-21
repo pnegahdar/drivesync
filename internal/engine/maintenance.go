@@ -73,7 +73,9 @@ func (s *Server) retireRow(m *Metadata, r Row) {
 // Run periodically even when no clients are active. Failed deletions remain
 // charged. A backlog larger than one pass is not an error: the next resumes it.
 func (s *Server) CollectGarbage(ctx context.Context) error {
-	return errors.Join(s.collect(ctx), s.CompactTombstones(ctx))
+	return s.runMaintenance(ctx, func(ctx context.Context) error {
+		return errors.Join(s.collect(ctx), s.compactTombstones(ctx))
+	})
 }
 
 // writingLive is true while this authority is publishing the ticket, or while
@@ -144,6 +146,15 @@ func (s *Server) maintenance(ctx context.Context) (func(), bool, error) {
 	return g.tryMaintenance(ctx)
 }
 
+func (s *Server) runMaintenance(ctx context.Context, run func(context.Context) error) error {
+	release, ok, err := s.maintenance(ctx)
+	if err != nil || !ok {
+		return err
+	}
+	defer release()
+	return run(ctx)
+}
+
 // RunGC runs maintenance in a background worker owned by the embedder. Start
 // it once per authority and cancel its context before closing stores.
 func (s *Server) RunGC(ctx context.Context, interval time.Duration) error {
@@ -191,6 +202,24 @@ func (s *Server) renew(ctx context.Context, p Principal, id, tid string) error {
 		return nil
 	}
 	observed := t.Expires
+	update := func(t *Ticket) error {
+		// Carry a renewal observed while valid across the write.
+		if inFlight || !t.Expires.Equal(observed) {
+			if !t.Expires.After(s.now()) {
+				if !t.Writing {
+					return ErrExpired
+				}
+			} else if t.Expires.Sub(s.now()) >= ttl/2 {
+				return nil
+			}
+		}
+		t.Expires = s.now().Add(ttl)
+		s.stampLease(t)
+		return nil
+	}
+	if pg, ok := s.Meta.(*PostgresMetaStore); ok {
+		return pg.updateUploadTicket(ctx, p, id, tid, update)
+	}
 	ctx = context.WithValue(ctx, scopeKey{}, Scope{Principal: p, Folder: id, NoFiles: true, Write: true, Tickets: []string{tid}, Garbage: []string{}})
 	return s.Meta.Transaction(ctx, func(m *Metadata) error {
 		if _, e := access(m, p, id, true, false); e != nil {
@@ -200,27 +229,9 @@ func (s *Server) renew(ctx context.Context, p Principal, id, tid string) error {
 		if !ok || t.Principal != p || t.FolderID != id || t.AuthEpoch != m.Folders[id].AuthEpoch {
 			return ErrDenied
 		}
-		ttl := s.ReservationTTL
-		if ttl <= 0 {
-			ttl = 5 * time.Minute
+		if err := update(&t); err != nil {
+			return err
 		}
-		// Same instant the pre-check saw while it was still valid. Carrying
-		// the renewal across this write is what the stream already earned.
-		if !inFlight && t.Expires.Equal(observed) {
-			t.Expires = s.now().Add(ttl)
-			s.stampLease(&t)
-			m.Tickets[tid] = t
-			return nil
-		}
-		if !t.Expires.After(s.now()) {
-			if !t.Writing {
-				return ErrExpired
-			}
-		} else if t.Expires.Sub(s.now()) >= ttl/2 {
-			return nil
-		}
-		t.Expires = s.now().Add(ttl)
-		s.stampLease(&t)
 		m.Tickets[tid] = t
 		return nil
 	})
@@ -340,7 +351,7 @@ var syncDirectoryFile = func(f *os.File) error { return f.Sync() }
 func (s *Server) RecoverUploads(ctx context.Context) error {
 	// The ordinary collector also retires publications with no live Put. Use
 	// the same bounded transitions during recovery instead of a global write.
-	return s.collect(ctx)
+	return s.runMaintenance(ctx, s.collect)
 }
 
 // Run recovers interrupted publications, then performs background collection

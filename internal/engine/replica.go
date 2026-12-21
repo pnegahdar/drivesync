@@ -137,10 +137,11 @@ type Replica struct {
 	client            Client
 	folder            string
 	session           string
-	key               FolderKey
+	crypto            folderCrypto
 	dir               string
 	opts              Options
 	root              *os.Root
+	rootExact         bool
 	rootDev           uint64 // root's st_dev while root stays open; see holdRoot
 	db                *sql.DB
 	lock              *os.File
@@ -149,7 +150,7 @@ type Replica struct {
 	missingDeferred   map[string]uint64
 	ignoreFingerprint string
 	ignoredChanged    bool
-	ruleSnap          []string
+	ruleSnap          *ignoreRules
 	baselineFiles     int64
 	baselineBytes     int64
 	adoption          bool
@@ -157,7 +158,11 @@ type Replica struct {
 	awaiting          int
 	remoteOnlyPaths   map[string]bool
 	placeholderPaths  map[string]bool
-	compared          int64 // scan and reconciliation loop visits, under syncMu, for tests
+	metadataOpens     int64
+	exactListings     int64
+	placeholderStats  int64
+	remoteOnlyListed  func(string) // optional listing observer for tests
+	compared          int64        // scan and reconciliation loop visits, under syncMu, for tests
 	byID              map[[32]byte]string
 	byLocal           map[string]string
 	byFold            map[string]string
@@ -327,8 +332,9 @@ func Attach(ctx context.Context, c Client, id string, k FolderKey, dir string, o
 		}
 	}
 	rctx, cancel := context.WithCancel(context.Background())
-	r := &Replica{missingDeferred: map[string]uint64{}, tombstones: map[string]uint64{}, retryAt: map[string]time.Time{}, retryNotes: map[string]retryNote{}, session: session, quarantine: map[string]Row{}, ignoredRows: map[string]Row{}, retryRows: map[string]Row{}, blockedLocal: map[string]bool{}, client: c, folder: id, key: k, dir: dir, opts: o, root: root, db: db, lock: lock, index: map[string]IndexEntry{}, byID: map[[32]byte]string{}, byLocal: map[string]string{}, byFold: map[string]string{}, rejected: map[string]Rejection{}, ctx: rctx, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1), changed: make(chan struct{}, 1), rescheduled: make(chan struct{}, 1), fullInterval: fullCheckInterval, now: time.Now, mono: time.Now, after: time.After}
+	r := &Replica{missingDeferred: map[string]uint64{}, tombstones: map[string]uint64{}, retryAt: map[string]time.Time{}, retryNotes: map[string]retryNote{}, session: session, quarantine: map[string]Row{}, ignoredRows: map[string]Row{}, retryRows: map[string]Row{}, blockedLocal: map[string]bool{}, client: c, folder: id, crypto: newFolderCrypto(k, id), dir: dir, opts: o, root: root, db: db, lock: lock, index: map[string]IndexEntry{}, byID: map[[32]byte]string{}, byLocal: map[string]string{}, byFold: map[string]string{}, rejected: map[string]Rejection{}, ctx: rctx, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1), changed: make(chan struct{}, 1), rescheduled: make(chan struct{}, 1), fullInterval: fullCheckInterval, now: time.Now, mono: time.Now, after: time.After}
 	r.holdRoot(root)
+	r.watchRules(compileIgnoreRules(o.Ignore, o.GuideName))
 	r.downloadSlots = make(chan struct{}, o.Downloads)
 	r.stagingChanged = make(chan struct{})
 	if _, me := os.Lstat(filepath.Join(dir, rootMarker)); errors.Is(me, os.ErrNotExist) {
@@ -349,6 +355,7 @@ func Attach(ctx context.Context, c Client, id string, k FolderKey, dir string, o
 		cleanup()
 		return nil, e
 	}
+	r.probeRootSpelling()
 	cleanupBase := cleanup
 	cleanup = func() { r.rootLock.Close(); cleanupBase() }
 	tombs, e := db.Query("SELECT id,version FROM tombstones")
@@ -602,6 +609,56 @@ func (r *Replica) save(v IndexEntry) error {
 	}
 	return e
 }
+
+// saveEntries persists a committed authority batch before changing the local
+// lookup maps. A tombstone and its replacement may share a local spelling.
+func (r *Replica) saveEntries(entries []IndexEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	replaced := make(map[string]IndexEntry, len(entries))
+	for n, v := range entries {
+		if v.Directory && !v.Deleted && !v.RemoteOnly && v.Inode == 0 {
+			if info, err := r.root.Lstat(v.Local); err == nil && info.IsDir() {
+				v.Dev, v.Inode = device(info), inodeOf(info)
+				entries[n] = v
+			}
+		}
+		replaced[v.Path] = v
+	}
+	locals := make(map[string]string, len(entries))
+	for _, v := range entries {
+		if v.Deleted {
+			continue
+		}
+		if other := locals[v.Local]; other != "" && other != v.Path {
+			return fmt.Errorf("local path already mapped: %s", v.Local)
+		}
+		if other := r.byLocal[v.Local]; other != "" && other != v.Path {
+			next, changing := replaced[other]
+			if !changing || !next.Deleted && next.Local == v.Local {
+				return fmt.Errorf("local path already mapped: %s", v.Local)
+			}
+		}
+		locals[v.Local] = v.Path
+	}
+	if err := storeIndex(r.ctx, r.db, entries, nil); err != nil {
+		return err
+	}
+	r.guidesDirty = true
+	for _, v := range entries {
+		if v.Deleted {
+			r.Remember(v)
+		}
+	}
+	for _, v := range entries {
+		if !v.Deleted {
+			r.Remember(v)
+		}
+	}
+	return nil
+}
+
 func (r *Replica) forget(p string) error {
 	e := storeIndex(r.ctx, r.db, nil, []string{p})
 	if e == nil {
@@ -609,24 +666,57 @@ func (r *Replica) forget(p string) error {
 	}
 	return e
 }
-func pathIgnored(p string, dir bool, patterns []string) bool {
-	return (&Replica{}).ignore(p, dir, patterns)
+
+type ignoreRule struct {
+	parts   []string
+	base    string
+	onlyDir bool
 }
-func (r *Replica) ignore(p string, dir bool, patterns []string) bool {
-	if r.ignoreOne(p, dir, patterns) {
+
+type ignoreRules struct {
+	raw   []string
+	guide string
+	rules []ignoreRule
+}
+
+func compileIgnoreRules(raw []string, guide string) *ignoreRules {
+	out := &ignoreRules{raw: raw, guide: strings.ToLower(foldPath(guide))}
+	for _, text := range raw {
+		pattern := strings.ToLower(foldPath(strings.TrimSpace(text)))
+		if pattern == "" || strings.HasPrefix(pattern, "#") {
+			continue
+		}
+		rule := ignoreRule{onlyDir: strings.HasSuffix(pattern, "/")}
+		pattern = strings.TrimSuffix(pattern, "/")
+		if !strings.Contains(pattern, "/") {
+			rule.base = pattern
+		}
+		rule.parts = strings.Split(strings.TrimPrefix(pattern, "/"), "/")
+		out.rules = append(out.rules, rule)
+	}
+	return out
+}
+
+func pathIgnored(p string, dir bool, patterns []string) bool {
+	return compileIgnoreRules(patterns, "").ignore(p, dir)
+}
+
+func (rules *ignoreRules) ignore(p string, dir bool) bool {
+	if rules.ignoreOne(p, dir) {
 		return true
 	}
 	for parent := path.Dir(p); parent != "."; parent = path.Dir(parent) {
-		if r.ignoreOne(parent, true, patterns) {
+		if rules.ignoreOne(parent, true) {
 			return true
 		}
 	}
 	return false
 }
-func (r *Replica) ignoreOne(p string, dir bool, patterns []string) bool {
+
+func (rules *ignoreRules) ignoreOne(p string, dir bool) bool {
 	p = strings.ToLower(foldPath(p))
 	base := path.Base(p)
-	if r.opts.GuideName != "" && base == strings.ToLower(foldPath(r.opts.GuideName)) {
+	if rules != nil && rules.guide != "" && base == rules.guide {
 		return true
 	}
 	if base == ".ds_store" || base == ".drivesyncignore" || strings.HasPrefix(base, ".drivesync") || strings.HasPrefix(base, ".~") || strings.HasPrefix(base, "~$") || strings.HasSuffix(base, "~") || strings.HasSuffix(base, ".swp") || strings.HasSuffix(base, ".swo") || strings.HasSuffix(base, ".tmp") {
@@ -636,29 +726,26 @@ func (r *Replica) ignoreOne(p string, dir bool, patterns []string) bool {
 	if strings.Contains("/"+p+"/", "/.git/") {
 		return true
 	}
-	for _, raw := range patterns {
-		pattern := strings.ToLower(foldPath(strings.TrimSpace(raw)))
-		if pattern == "" || strings.HasPrefix(pattern, "#") {
+	if rules == nil || len(rules.rules) == 0 {
+		return false
+	}
+	names := strings.Split(p, "/")
+	for _, rule := range rules.rules {
+		if rule.onlyDir && !dir {
 			continue
 		}
-		onlyDir := strings.HasSuffix(pattern, "/")
-		pattern = strings.TrimSuffix(pattern, "/")
-		if onlyDir && !dir {
-			continue
-		}
-		anchored := strings.HasPrefix(pattern, "/")
-		pattern = strings.TrimPrefix(pattern, "/")
-		if globPath(strings.Split(pattern, "/"), strings.Split(p, "/")) {
+		if globPath(rule.parts, names) {
 			return true
 		}
-		if !anchored && !strings.Contains(pattern, "/") {
-			if ok, _ := path.Match(pattern, base); ok {
+		if rule.base != "" {
+			if ok, _ := path.Match(rule.base, base); ok {
 				return true
 			}
 		}
 	}
 	return false
 }
+
 func (r *Replica) remotePath(local string) string {
 	if p, ok := r.byLocal[local]; ok {
 		return p
@@ -684,17 +771,7 @@ func (r *Replica) ScanLocal() (map[string]LocalFile, error) {
 // the rest over from the last scan, unless that scan's result doesn't fit.
 func (r *Replica) scanLocal(dirty map[string]bool) (map[string]LocalFile, scanChanges, error) {
 	patterns := r.patterns()
-	var scope *scanScope
-	if memo := r.lastScanned; dirty != nil && memo != nil && memo.guide == r.opts.GuideName && slices.Equal(memo.rules, patterns) {
-		// What the replica itself wrote since, a download just now
-		// included, may not have reached its watcher yet.
-		for d := range r.touched {
-			if _, named := dirty[d]; !named {
-				dirty[d] = false
-			}
-		}
-		scope = newScanScope(dirty, memo)
-	}
+	scope := r.localScanScope(dirty, patterns)
 	r.lastScanned, r.touched = nil, nil
 	out, changes, e := r.scanWith(patterns, scope)
 	if errors.Is(e, errScopeStale) {
@@ -703,7 +780,22 @@ func (r *Replica) scanLocal(dirty map[string]bool) (map[string]LocalFile, scanCh
 	return out, changes, e
 }
 
-func (r *Replica) scanWith(patterns []string, scope *scanScope) (map[string]LocalFile, scanChanges, error) {
+func (r *Replica) localScanScope(dirty map[string]bool, patterns *ignoreRules) *scanScope {
+	memo := r.lastScanned
+	if dirty == nil || memo == nil || memo.remapped || memo.guide != r.opts.GuideName || !slices.Equal(memo.rules, patterns.raw) {
+		return nil
+	}
+	dirty = maps.Clone(dirty)
+	// A download just now may not have reached the watcher yet.
+	for d := range r.touched {
+		if _, named := dirty[d]; !named {
+			dirty[d] = false
+		}
+	}
+	return newScanScope(dirty, memo)
+}
+
+func (r *Replica) scanWith(patterns *ignoreRules, scope *scanScope) (map[string]LocalFile, scanChanges, error) {
 	if scope == nil {
 		r.scans.Add(1)
 	}
@@ -728,7 +820,7 @@ func (r *Replica) scanWith(patterns []string, scope *scanScope) (map[string]Loca
 	}
 	next := make(map[string]scanHash, size)
 	skipped := []string{}
-	for _, rule := range patterns {
+	for _, rule := range patterns.raw {
 		raw := strings.TrimSpace(rule)
 		_, err := path.Match(strings.ReplaceAll(raw, "**", "*"), "check")
 		if strings.HasPrefix(raw, "!") || strings.Contains(raw, "\\") || err != nil {
@@ -754,7 +846,7 @@ func (r *Replica) scanWith(patterns []string, scope *scanScope) (map[string]Loca
 	// Only a watcher that vouches for the tree names the folders a later
 	// scan reads; without one, every scan walks the tree.
 	if e == nil && watching {
-		r.lastScanned = s.memo(patterns)
+		r.lastScanned = s.memo(patterns.raw)
 	}
 	return out, s.changes, e
 }
@@ -971,12 +1063,9 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 	if re != nil {
 		return checked, re
 	}
-	if rules == nil {
-		rules = []string{}
-	}
-	r.ruleSnap = rules
+	r.ruleSnap = compileIgnoreRules(rules, r.opts.GuideName)
 	defer func() { r.ruleSnap = nil }()
-	r.watchRules(rules)
+	r.watchRules(r.ruleSnap)
 	var firstError error
 	failures := 0
 	record := func(e error) {
@@ -1022,17 +1111,20 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 	var deleteErr, e error
 	due, hydrated := 0, false
 	if partial {
-		record(r.hydrateRequested(ctx))
+		record(r.hydrateRequested(ctx, nil))
 		hydrated = failures == localFailures
 		local, due = r.inspectRejections()
 		changes.paths = map[string]bool{}
 	} else {
-		record(r.prepareRemoteOnly(ctx))
-		record(r.hydrateRequested(ctx))
+		scope := r.localScanScope(dirty, r.ruleSnap)
+		record(r.prepareRemoteOnly(ctx, scope))
+		// Preparation may touch additional directories before hydration.
+		scope = r.localScanScope(dirty, r.ruleSnap)
+		record(r.hydrateRequested(ctx, scope))
 		if local, changes, e = r.scanLocal(dirty); e != nil {
 			return checked, e
 		}
-		r.includeRemoteOnly(local)
+		r.includeRemoteOnly(local, changes)
 		r.prepareCollapsedMoves(local)
 		r.hydrateMoves(ctx, local)
 		deleteErr = r.deleteSafety(local, changes)
@@ -1072,13 +1164,13 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 	}
 	for old, i := range changes.entries(r) {
 		r.compared++
-		if partial || deleteErr != nil || i.Deleted || i.Awaiting || presentLocal[i.Local] || r.localBlocked(old) || r.ignore(i.Local, i.Directory, r.patterns()) {
+		if partial || deleteErr != nil || i.Deleted || i.Awaiting || presentLocal[i.Local] || r.localBlocked(old) || r.patterns().ignore(i.Local, i.Directory) {
 			continue
 		}
 		// Only an entry that's gone, with remote retries waiting, pays for
 		// its path ID.
 		if len(r.retryRows) > 0 {
-			oldPID, _ := PathID(r.key, r.folder, old)
+			oldPID, _ := r.crypto.pathID(old)
 			if _, remotePending := r.retryRows[oldPID]; remotePending {
 				continue
 			}
@@ -1115,8 +1207,8 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 	sort.SliceStable(paths, func(i, j int) bool { _, a := renames[paths[i]]; _, b := renames[paths[j]]; return !a && b })
 	pairs := map[string]string{}
 	for next, old := range renames {
-		a, _ := PathID(r.key, r.folder, next)
-		b, _ := PathID(r.key, r.folder, old)
+		a, _ := r.crypto.pathID(next)
+		b, _ := r.crypto.pathID(old)
 		pairs[a] = b
 		pairs[b] = a
 	}
@@ -1160,7 +1252,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 				if bad[m.PathID] {
 					if !m.Deleted {
 						for p, v := range snapshots {
-							pid, _ := PathID(r.key, r.folder, p)
+							pid, _ := r.crypto.pathID(p)
 							if pid == m.PathID {
 								if ae := r.awaitWinner(p); ae != nil {
 									return ae
@@ -1222,7 +1314,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 						ids[m.PathID] = true
 					}
 					for p, v := range saved {
-						pid, _ := PathID(r.key, r.folder, p)
+						pid, _ := r.crypto.pathID(p)
 						if ids[pid] {
 							snapshots[p] = v
 						}
@@ -1255,6 +1347,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 			tickets = nil
 			return nil
 		}
+		entries := make([]IndexEntry, 0, len(d.Rows))
 		for _, row := range d.Rows {
 			if row.Deleted {
 				if p, ok := r.byID[indexHash(row.PathID)]; ok {
@@ -1262,34 +1355,43 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 					i.Deleted = true
 					i.Hash = [32]byte{}
 					i.Version = row.Version
-					if se := r.save(i); se != nil {
-						return se
-					}
+					entries = append(entries, i)
 				}
 				continue
 			}
-			m, me := OpenMetadata(r.key, r.folder, row)
+			m, me := r.crypto.openMetadata(row)
 			if me != nil {
 				return me
 			}
 			v := snapshots[m.Path]
-			if se := r.save(IndexEntry{Path: m.Path, Local: v.Local, Hash: indexHash(v.Hash), Version: row.Version, Directory: v.Directory, Size: v.Size, Mode: v.Mode}); se != nil {
-				return se
-			}
+			entries = append(entries, IndexEntry{Path: m.Path, Local: v.Local, Hash: indexHash(v.Hash), Version: row.Version, Directory: v.Directory, Size: v.Size, Mode: v.Mode})
+		}
+		if err := r.saveEntries(entries); err != nil {
+			return err
 		}
 		batch = nil
 		snapshots = map[string]LocalFile{}
 		tickets = nil
 		return nil
 	}
+	const batchSealedLimit = 32 << 20
 	for _, p := range paths {
 		v := local[p]
-		// Do not let a slow next transfer expire already-uploaded batch members.
-		// Renewal protects the stream currently flowing, not idle sibling tickets.
-		if len(batch) > 0 && (v.Size > ChunkSize || time.Now().Add(time.Second).After(tickets[0].Expires)) {
+		sealedSize := SealedSize(v.Size)
+		var batchBytes int64
+		for _, t := range tickets {
+			batchBytes += t.SealedSize
+		}
+		mutations := 1
+		if _, renaming := renames[p]; renaming {
+			mutations++
+		}
+		if len(batch) > 0 && (len(batch)+mutations > 16 || sealedSize > batchSealedLimit-batchBytes ||
+			time.Now().Add(time.Second).After(tickets[0].Expires)) {
 			if e = flush(); e != nil {
 				return checked, e
 			}
+			batchBytes = 0
 		}
 		r.mu.Lock()
 		rej, blocked := r.rejected[p]
@@ -1308,7 +1410,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 			}
 		}
 		base := r.index[p].Version
-		pid, _ := PathID(r.key, r.folder, p)
+		pid, _ := r.crypto.pathID(p)
 		base = max(base, r.tombstones[pid])
 		if pending, ok := r.quarantine[pid]; ok {
 			base = max(base, pending.Version)
@@ -1316,11 +1418,15 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 		renameDelete := []Mutation{}
 		if old, ok := renames[p]; ok {
 			i := r.index[old]
-			oldpid, _ := PathID(r.key, r.folder, old)
+			oldpid, _ := r.crypto.pathID(old)
 			renameDelete = append(renameDelete, Mutation{PathID: oldpid, BaseVersion: i.Version, Deleted: true})
 		}
-		preview, _ := SealMetadata(r.key, r.folder, pid, FileMetadata{Path: p, BlobID: strings.Repeat("0", 32), Size: v.Size, Mode: v.Mode, Directory: v.Directory, Hash: v.Hash})
-		request := UploadRequest{SessionID: r.session, PathID: pid, BaseVersion: base, SealedSize: SealedSize(v.Size), MetadataBytes: int64(len(preview))}
+		metadata := FileMetadata{Path: p, BlobID: strings.Repeat("0", 32), Size: v.Size, Mode: v.Mode, Directory: v.Directory, Hash: v.Hash}
+		metadataBytes, e := sealedMetadataSize(metadata)
+		if e != nil {
+			return checked, e
+		}
+		request := UploadRequest{SessionID: r.session, PathID: pid, BaseVersion: base, SealedSize: sealedSize, MetadataBytes: metadataBytes}
 		t, reused := r.takePending(ctx, p, request, v.Hash)
 		e = nil
 		if !reused {
@@ -1392,7 +1498,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 		pr, pw := io.Pipe()
 		sealedDone := make(chan error, 1)
 		go func() {
-			e := SealContent(pw, io.TeeReader(io.LimitReader(&contextReader{ctx, src}, v.Size), h), r.key, r.folder, t.BlobID, pid)
+			e := SealContent(pw, io.TeeReader(io.LimitReader(&contextReader{ctx, src}, v.Size), h), r.crypto.key, r.folder, t.BlobID, pid)
 			_ = pw.CloseWithError(e)
 			sealedDone <- e
 		}()
@@ -1417,8 +1523,8 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 			record(e)
 			continue
 		}
-		m := FileMetadata{Path: p, BlobID: t.BlobID, Size: v.Size, Mode: v.Mode, Directory: v.Directory, Hash: v.Hash}
-		sealed, e := SealMetadata(r.key, r.folder, pid, m)
+		metadata.BlobID = t.BlobID
+		sealed, e := r.crypto.sealMetadata(pid, metadata)
 		if e != nil {
 			return checked, e
 		}
@@ -1429,7 +1535,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 		r.mu.Lock()
 		delete(r.rejected, p)
 		r.mu.Unlock()
-		if len(batch) >= 16 || v.Size > ChunkSize {
+		if len(batch) >= 16 || batchBytes+t.SealedSize >= batchSealedLimit {
 			if e = flush(); e != nil {
 				return checked, e
 			}
@@ -1443,7 +1549,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 	for p, v := range changes.entries(r) {
 		r.compared++
 		if _, ok := local[p]; !ok && !partial && !v.Deleted && !v.Awaiting && !heldDeletes[p] && !r.localBlocked(p) && deleteErr == nil {
-			if !r.writable || r.ignore(v.Local, v.Directory, r.patterns()) || r.rejectedSameHash(v.hashString()) {
+			if !r.writable || r.patterns().ignore(v.Local, v.Directory) || r.rejectedSameHash(v.hashString()) {
 				continue
 			}
 			deleted = append(deleted, p)
@@ -1459,7 +1565,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 		mutations := []Mutation{}
 		for _, p := range group {
 			i := r.index[p]
-			pid, _ := PathID(r.key, r.folder, p)
+			pid, _ := r.crypto.pathID(p)
 			if r.exactExists(i.Local) {
 				continue
 			}
@@ -1500,15 +1606,17 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 			}
 			continue
 		}
+		entries := make([]IndexEntry, 0, len(d.Rows))
 		for _, row := range d.Rows {
 			p := r.byID[indexHash(row.PathID)]
 			i := r.index[p]
 			i.Deleted = true
 			i.Hash = [32]byte{}
 			i.Version = row.Version
-			if e = r.save(i); e != nil {
-				return checked, e
-			}
+			entries = append(entries, i)
+		}
+		if e = r.saveEntries(entries); e != nil {
+			return checked, e
 		}
 	}
 	if partial {
@@ -1585,8 +1693,8 @@ func (r *Replica) pull(ctx context.Context, local map[string]LocalFile) error {
 	after := r.version
 	var snapshotErr error
 	if r.version == 0 {
-		if delta, ok := r.initialSnapshot(ctx); ok {
-			snapshotErr = r.pullDelta(ctx, local, delta)
+		if delta, metadata, ok := r.initialSnapshot(ctx); ok {
+			snapshotErr = r.pullDelta(ctx, local, delta, metadata)
 			if snapshotErr == nil {
 				after = r.version
 			} else {
@@ -1598,12 +1706,19 @@ func (r *Replica) pull(ctx context.Context, local map[string]LocalFile) error {
 	if e != nil {
 		return e
 	}
-	if e = r.pullDelta(ctx, local, delta); e != nil {
+	if e = r.pullDelta(ctx, local, delta, nil); e != nil {
 		return e
 	}
 	return snapshotErr
 }
-func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, delta Delta) error {
+func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, delta Delta, snapshotMetadata map[string]FileMetadata) error {
+	var snapshotVersions map[string]uint64
+	if snapshotMetadata != nil {
+		snapshotVersions = make(map[string]uint64, len(delta.Rows))
+		for _, row := range delta.Rows {
+			snapshotVersions[row.PathID] = row.Version
+		}
+	}
 	var firstError error
 	var e error
 	affected := map[string]bool{}
@@ -1613,7 +1728,9 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 				affected[pid] = true
 			}
 		}
-		r.reconcileFull(&delta)
+		if err := r.reconcileFull(&delta); err != nil {
+			return fmt.Errorf("%w: %w", errPullIndex, err)
+		}
 	}
 	for _, row := range delta.Rows {
 		if old, ok := r.quarantine[row.PathID]; ok && old.Version != row.Version {
@@ -1659,7 +1776,14 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 	metadata := map[string]FileMetadata{}
 	for _, row := range delta.Rows {
 		if !row.Deleted {
-			m, me := OpenMetadata(r.key, r.folder, row)
+			if m, ok := snapshotMetadata[row.PathID]; ok && snapshotVersions[row.PathID] == row.Version {
+				metadata[row.PathID] = m
+				continue
+			}
+			if old, ok := r.quarantine[row.PathID]; ok && old.Version == row.Version {
+				continue
+			}
+			m, me := r.openMetadata(row)
 			if me != nil {
 				r.quarantine[row.PathID] = row
 				r.addError(fmt.Errorf("remote %s: %w", row.PathID, me))
@@ -1681,7 +1805,7 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 		if row.Deleted {
 			if p, ok := r.byID[indexHash(row.PathID)]; ok {
 				i := r.index[p]
-				if !i.Deleted && !i.Directory && !r.ignore(i.Local, false, r.patterns()) {
+				if !i.Deleted && !i.Directory && !r.patterns().ignore(i.Local, false) {
 					sources[i.hashString()] = append(sources[i.hashString()], row)
 				}
 			}
@@ -1787,7 +1911,7 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 		if old, ok := r.quarantine[row.PathID]; ok && old.Version == row.Version {
 			continue
 		}
-		e = r.apply(ctx, row)
+		e = r.apply(ctx, row, metadata[row.PathID])
 		if batch.err != nil {
 			return batch.err
 		}
@@ -1835,10 +1959,14 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 	for _, row := range delta.Rows {
 		affected[row.PathID] = true
 	}
+	pendingIDs := make([]any, 0, len(affected))
 	for pid := range affected {
-		if _, e = stateTx.Exec("DELETE FROM pending WHERE id=?", pid); e != nil {
-			return e
-		}
+		pendingIDs = append(pendingIDs, pid)
+	}
+	if e = execIn(ctx, stateTx, "DELETE FROM pending WHERE id IN (", pendingIDs); e != nil {
+		return e
+	}
+	for pid := range affected {
 		for kind, set := range map[string]map[string]Row{"quarantine": r.quarantine, "ignored": r.ignoredRows, "retry": r.retryRows} {
 			if row, ok := set[pid]; ok {
 				saved := pendingRow{Row: row, Kind: kind, RetryAt: r.retryAt[pid]}
@@ -1942,7 +2070,7 @@ func (r *Replica) inspectRejections() (map[string]LocalFile, int) {
 		// Directories too: a read-only or quota refusal parks a folder's
 		// creation like a file's upload.
 		v, e := r.inspectScan(p, local, prior, map[string]scanHash{})
-		if e == nil && !r.ignore(local, v.Directory, r.patterns()) {
+		if e == nil && !r.patterns().ignore(local, v.Directory) {
 			out[p] = v
 		}
 	}
@@ -2059,7 +2187,12 @@ var errDirectoryPending = errors.New("directory delete waits for tracked childre
 // local copy may be a move the next scan pairs up. It is a planned wait.
 var errMissingDeferred = fmt.Errorf("%w: local copy missing; waiting one pass for a move", ErrBusy)
 
-func (r *Replica) apply(ctx context.Context, row Row) (err error) {
+func (r *Replica) openMetadata(row Row) (FileMetadata, error) {
+	r.metadataOpens++
+	return r.crypto.openMetadata(row)
+}
+
+func (r *Replica) apply(ctx context.Context, row Row, m FileMetadata) (err error) {
 	downloaded := false
 	defer func() {
 		if err != nil && downloaded && !errors.Is(err, ErrIntegrity) && !errors.Is(err, errLocalObstacle) && !isTransferError(err) {
@@ -2078,7 +2211,7 @@ func (r *Replica) apply(ctx context.Context, row Row) (err error) {
 		}
 		r.tombstones[row.PathID] = max(r.tombstones[row.PathID], row.Version)
 		if !known && len(row.Metadata) > 0 {
-			m, e := OpenMetadata(r.key, r.folder, row)
+			m, e := r.openMetadata(row)
 			if e != nil {
 				return e
 			}
@@ -2112,7 +2245,7 @@ func (r *Replica) apply(ctx context.Context, row Row) (err error) {
 		if !known {
 			return nil
 		}
-		if r.ignore(i.Local, i.Directory, r.patterns()) {
+		if r.patterns().ignore(i.Local, i.Directory) {
 			i.Deleted = true
 			i.Version = row.Version
 			return r.save(i)
@@ -2154,7 +2287,7 @@ func (r *Replica) apply(ctx context.Context, row Row) (err error) {
 				if !v.Directory {
 					return e
 				}
-				if e = r.removeIgnored(i.Local, r.patterns()); e != nil {
+				if e = r.removeIgnored(i.Local); e != nil {
 					return e
 				}
 				if e = r.root.Remove(i.Local); e != nil {
@@ -2164,7 +2297,7 @@ func (r *Replica) apply(ctx context.Context, row Row) (err error) {
 					settled := r.retryNotes[row.PathID].Failures >= directoryWaits
 					for child, entry := range r.index {
 						if child != p && strings.HasPrefix(entry.Local, i.Local+"/") && !entry.Deleted {
-							pid, _ := PathID(r.key, r.folder, child)
+							pid, _ := r.crypto.pathID(child)
 							if pending, ok := r.retryRows[pid]; !settled || ok && pending.Deleted {
 								return errDirectoryPending
 							}
@@ -2192,10 +2325,7 @@ func (r *Replica) apply(ctx context.Context, row Row) (err error) {
 		i.Version = row.Version
 		return r.save(i)
 	}
-	m, e := OpenMetadata(r.key, r.folder, row)
-	if e != nil {
-		return fmt.Errorf("%w: %v", ErrIntegrity, e)
-	}
+	var e error
 	if !m.Directory {
 		if _, e = parseHash(m.Hash); e != nil || m.Hash == "" {
 			return ErrIntegrity
@@ -2209,7 +2339,7 @@ func (r *Replica) apply(ctx context.Context, row Row) (err error) {
 	}
 	for parent := p; parent != "."; parent = path.Dir(parent) {
 		if old, ok := r.byFold[foldPath(parent)]; ok && old != parent {
-			pid, _ := PathID(r.key, r.folder, old)
+			pid, _ := r.crypto.pathID(old)
 			if pending, ok := r.retryRows[pid]; ok && pending.Deleted {
 				return ErrBusy
 			}
@@ -2255,7 +2385,7 @@ func (r *Replica) apply(ctx context.Context, row Row) (err error) {
 	delete(r.missingDeferred, row.PathID)
 	// Ignore a remote path locally but keep its row unacknowledged in the index. It remains on the server.
 	patterns := r.patterns()
-	if r.ignore(m.Path, m.Directory, patterns) || r.ignore(local, m.Directory, patterns) {
+	if patterns.ignore(m.Path, m.Directory) || patterns.ignore(local, m.Directory) {
 		r.ignoredRows[row.PathID] = row
 		return nil
 	}
@@ -2308,7 +2438,7 @@ func (r *Replica) apply(ctx context.Context, row Row) (err error) {
 			}
 			counter := &countWriter{Writer: io.Discard}
 			received := &countReader{Reader: stream}
-			de = OpenContent(counter, received, r.key, r.folder, row.BlobID, row.PathID)
+			de = OpenContent(counter, received, r.crypto.key, r.folder, row.BlobID, row.PathID)
 			stream.Close()
 			if de != nil {
 				return storedContentError(de, received.n, row.SealedSize)
@@ -2373,7 +2503,7 @@ func (r *Replica) apply(ctx context.Context, row Row) (err error) {
 	counter := &countWriter{Writer: io.MultiWriter(f, h)}
 	received := &countReader{Reader: stream}
 	downloaded = true
-	e = OpenContent(counter, received, r.key, r.folder, row.BlobID, row.PathID)
+	e = OpenContent(counter, received, r.crypto.key, r.folder, row.BlobID, row.PathID)
 	stream.Close()
 	e = storedContentError(e, received.n, row.SealedSize)
 	if e == nil && (counter.n != m.Size || fmt.Sprintf("%x", h.Sum(nil)) != m.Hash) {
@@ -2450,15 +2580,15 @@ func (w *countWriter) Write(p []byte) (int, error) {
 }
 
 func mustReadDir(p string) []os.DirEntry { entries, _ := os.ReadDir(p); return entries }
-func (r *Replica) patterns() []string {
+func (r *Replica) patterns() *ignoreRules {
 	if r.ruleSnap != nil {
 		return r.ruleSnap
 	}
 	rules, e := r.readRules()
 	if e != nil {
-		return append([]string(nil), r.opts.Ignore...)
+		rules = r.opts.Ignore
 	}
-	return rules
+	return compileIgnoreRules(rules, r.opts.GuideName)
 }
 
 // readRules loads ignore rules once. The caller of Sync keeps the result for
@@ -2494,7 +2624,7 @@ func (r *Replica) presentContent(local map[string]LocalFile) (int, int64) {
 	var bytes int64
 	patterns := r.patterns()
 	for p, entry := range r.index {
-		if entry.Deleted || entry.RemoteOnly || entry.Directory || r.localBlocked(p) || r.ignore(entry.Local, entry.Directory, patterns) {
+		if entry.Deleted || entry.RemoteOnly || entry.Directory || r.localBlocked(p) || patterns.ignore(entry.Local, entry.Directory) {
 			continue
 		}
 		v, ok := local[p]
@@ -2615,7 +2745,7 @@ func (r *Replica) unremember(p string) {
 		if r.byFold[folded] == p {
 			delete(r.byFold, folded)
 		}
-		pid, _ := PathID(r.key, r.folder, p)
+		pid, _ := r.crypto.pathID(p)
 		delete(r.byID, indexHash(pid))
 		r.trackSpecial(old, false)
 		delete(r.index, p)
@@ -2649,7 +2779,7 @@ func (r *Replica) Remember(v IndexEntry) {
 		r.status.PlaceholderBytes += v.Size
 		r.mu.Unlock()
 	}
-	pid, _ := PathID(r.key, r.folder, v.Path)
+	pid, _ := r.crypto.pathID(v.Path)
 	r.byID[indexHash(pid)] = v.Path
 	if !v.Deleted {
 		r.byLocal[v.Local] = v.Path
@@ -2670,6 +2800,16 @@ func (r *Replica) awaitWinner(p string) error {
 	return nil
 }
 func (r *Replica) exactExists(p string) bool {
+	info, err := r.root.Lstat(p)
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	if r.rootExact && r.rootDev != 0 && device(info) == r.rootDev && !strings.Contains(p, "/") {
+		return true
+	}
+	if exact, known := exactDiskPath(r.root, p); known {
+		return exact
+	}
 	parts := strings.Split(p, "/")
 	for i, part := range parts {
 		dir := "."
@@ -2680,6 +2820,7 @@ func (r *Replica) exactExists(p string) bool {
 		if e != nil {
 			return !errors.Is(e, os.ErrNotExist)
 		}
+		r.exactListings++
 		entries, e := f.ReadDir(-1)
 		f.Close()
 		if e != nil {
@@ -2776,7 +2917,7 @@ func (r *Replica) moveRemote(row Row, m FileMetadata, old IndexEntry) error {
 	if known, ok := r.index[m.Path]; ok && !known.Deleted && !r.exactExists(known.Local) {
 		return ErrBusy
 	}
-	if r.ignore(local, false, r.patterns()) {
+	if r.patterns().ignore(local, false) {
 		return ErrBusy
 	}
 	if r.placeholderAt(old, old.Local) {
@@ -2826,7 +2967,7 @@ func (r *Replica) moveRemote(row Row, m FileMetadata, old IndexEntry) error {
 	if e = r.save(old); e != nil {
 		return e
 	}
-	pid, _ := PathID(r.key, r.folder, old.Path)
+	pid, _ := r.crypto.pathID(old.Path)
 	r.tombstones[pid] = row.Version
 	return r.save(IndexEntry{Path: m.Path, Local: local, Hash: indexHash(m.Hash), Version: row.Version, Size: m.Size, Mode: r.localMode(local, false)})
 }

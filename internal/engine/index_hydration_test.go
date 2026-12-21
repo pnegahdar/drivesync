@@ -162,3 +162,57 @@ func TestCompactIndexFetchRetryAfterRestart(t *testing.T) {
 		t.Fatal(pending, e)
 	}
 }
+
+func TestScopedPlaceholderRetryWithDirtyEditElsewhere(t *testing.T) {
+	s, _ := testServer(t)
+	base := s.Client(owner)
+	f, key := folderFor(t, base, Limits{})
+	w := replicaFor(t, base, f, key, "writer", true)
+	writeLocal(t, w, "cold/queued", "remote content")
+	writeLocal(t, w, "hot/existing", "other content")
+	if err := w.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	c := &compactRetryClient{Client: base, fail: true}
+	r := lazyReplica(t, c, f, key)
+	if err := r.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r.local.watching = true
+	if _, err := r.ScanLocal(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := r.Fetch(t.Context(), "cold/queued")
+	if err != nil || len(got.Failed) != 1 {
+		t.Fatalf("failed fetch: %+v %v", got, err)
+	}
+	pid, _ := PathID(key, f.ID, "cold/queued")
+	if row, ok := r.retryRows[pid]; !ok || pullRetries(row) {
+		t.Fatalf("missing hydration retry: %+v", row)
+	}
+	r.retryAt[pid] = r.now().Add(-time.Second)
+	c.fail = false
+	if err := r.root.Chmod("cold/queued", 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeLocal(t, r, "hot/edit", "new local content")
+	dirty := map[string]bool{"hot": false}
+	scope := r.localScanScope(dirty, r.patterns())
+	if scope == nil || scope.includesFolder("cold") {
+		t.Fatal("the placeholder must be outside the dirty scope")
+	}
+	if _, err := r.sync(t.Context(), false, true, localDirs, dirty); err != nil {
+		t.Fatal(err)
+	}
+	data, err := r.root.ReadFile("cold/queued")
+	if err != nil || string(data) != "remote content" {
+		t.Fatalf("placeholder was not hydrated: %q %v", data, err)
+	}
+	if _, pending := r.retryRows[pid]; pending {
+		t.Fatal("successful fetch left the hydration retry pending")
+	}
+	if got := remoteFiles(t, base, f, key)["hot/edit"]; got != "new local content" {
+		t.Fatalf("dirty edit was not uploaded: %q", got)
+	}
+}

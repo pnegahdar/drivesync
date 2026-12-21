@@ -24,7 +24,7 @@ func (i IndexEntry) hashString() string {
 // contentRow reconstructs only the transfer identity. The original remote path
 // remains the AEAD binding even when hydration publishes a moved placeholder.
 func (r *Replica) contentRow(i IndexEntry) Row {
-	pid, _ := PathID(r.key, r.folder, i.Path)
+	pid, _ := r.crypto.pathID(i.Path)
 	return Row{FolderID: r.folder, PathID: pid, BlobID: hex.EncodeToString(i.Blob[:]), Version: i.Version, SealedSize: SealedSize(i.Size)}
 }
 

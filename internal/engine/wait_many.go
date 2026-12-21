@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -55,14 +56,28 @@ func (s *Server) waitMany(ctx, final context.Context, p Principal, waits []Folde
 		return nil, err
 	}
 	defer release()
+	checkIDs, checkWaits := ids, waits
 	for {
-		out, err := s.waitVersions(ctx, p, ids, waits)
+		out, err := s.waitVersions(ctx, p, checkIDs, checkWaits)
 		if ctx.Err() == nil && (err != nil || len(out) != 0) {
 			return out, err
 		}
 		select {
 		case <-sub.wake:
 			if ctx.Err() == nil {
+				woken, all := sub.take()
+				if all {
+					checkIDs, checkWaits = ids, waits
+				} else {
+					checkIDs = make([]string, 0, len(woken))
+					checkWaits = make([]FolderWait, 0, len(woken))
+					for _, wait := range waits {
+						if _, ok := woken[wait.Folder]; ok {
+							checkIDs = append(checkIDs, wait.Folder)
+							checkWaits = append(checkWaits, wait)
+						}
+					}
+				}
 				continue
 			}
 		case <-ctx.Done():
@@ -131,8 +146,14 @@ func (s *PostgresMetaStore) folderVersions(ctx context.Context, p Principal, ids
 		return nil, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT g.folder, f.data, g.data FROM `+s.tbl("grants")+` g JOIN `+s.tbl("folders")+` f ON f.id=g.folder WHERE g.principal=$1 AND g.folder=ANY($2)`, principalKey(p), ids)
-	return readFolderVersions(rows, err)
+	rows, err := tx.QueryContext(ctx, `SELECT g.folder, convert_from(f.data,'UTF8')::jsonb #>> '{Folder,Version}', g.data FROM `+s.tbl("grants")+` g JOIN `+s.tbl("folders")+` f ON f.id=g.folder WHERE g.principal=$1 AND g.folder=ANY($2) AND f.live<>0`, principalKey(p), ids)
+	return readFolderVersions(rows, err, func(data []byte) (uint64, bool, error) {
+		if len(data) == 0 {
+			return 0, true, nil // older records may omit the initial version
+		}
+		version, err := strconv.ParseUint(string(data), 10, 64)
+		return version, true, err
+	})
 }
 
 func (s *SQLiteMetaStore) folderVersions(ctx context.Context, p Principal, ids []string) (map[string]uint64, error) {
@@ -143,10 +164,17 @@ func (s *SQLiteMetaStore) folderVersions(ctx context.Context, p Principal, ids [
 	}
 	in := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
 	rows, err := s.reads.QueryContext(ctx, `SELECT g.folder, f.data, g.data FROM grants g JOIN folders f ON f.id=g.folder WHERE g.principal=? AND g.folder IN (`+in+`)`, args...)
-	return readFolderVersions(rows, err)
+	return readFolderVersions(rows, err, func(data []byte) (uint64, bool, error) {
+		var folder struct {
+			Deleted bool
+			Folder  struct{ Version uint64 }
+		}
+		err := json.Unmarshal(data, &folder)
+		return folder.Folder.Version, !folder.Deleted, err
+	})
 }
 
-func readFolderVersions(rows *sql.Rows, err error) (map[string]uint64, error) {
+func readFolderVersions(rows *sql.Rows, err error, decode func([]byte) (uint64, bool, error)) (map[string]uint64, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -158,16 +186,16 @@ func readFolderVersions(rows *sql.Rows, err error) (map[string]uint64, error) {
 		if err := rows.Scan(&id, &folderData, &roleData); err != nil {
 			return nil, err
 		}
-		var folder FolderRecord
-		var role Role
-		if err := json.Unmarshal(folderData, &folder); err != nil {
+		version, live, err := decode(folderData)
+		if err != nil {
 			return nil, err
 		}
+		var role Role
 		if err := json.Unmarshal(roleData, &role); err != nil {
 			return nil, err
 		}
-		if !folder.Deleted && (role == Owner || role == Writer || role == Reader) {
-			versions[id] = folder.Folder.Version
+		if live && (role == Owner || role == Writer || role == Reader) {
+			versions[id] = version
 		}
 	}
 	return versions, rows.Err()

@@ -31,12 +31,13 @@ type waitFlight struct {
 }
 
 type waitHub struct {
-	mu      sync.Mutex
-	wake    chan struct{}
-	waiters map[string]map[*httpWait]struct{}
-	flights map[string]*waitFlight
-	legacy  time.Time
-	gather  time.Duration // zero selects the normal gather window
+	mu          sync.Mutex
+	wake        chan struct{}
+	waiters     map[string]map[*httpWait]struct{}
+	flights     map[string]*waitFlight
+	legacy      time.Time
+	multiplexed bool
+	gather      time.Duration // zero selects the normal gather window
 }
 
 func (c *HTTPClient) Wait(ctx context.Context, id string, after uint64) (uint64, error) {
@@ -206,10 +207,13 @@ func (h *waitHub) poll(c *HTTPClient, ctx context.Context, flight *waitFlight, w
 	out, err := c.rpc(ctx, WireRequest{Op: "wait_many", Waits: waits})
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if err == nil {
+		h.multiplexed = true
+	}
 	if h.flights[waits[0].Folder] != flight {
 		return
 	}
-	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrDenied) {
+	if errors.Is(err, ErrInvalid) || !h.multiplexed && errors.Is(err, ErrDenied) {
 		h.legacy = time.Now().Add(waitLegacyTTL)
 		h.cancelFlights()
 		for id, waiters := range h.waiters {

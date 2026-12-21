@@ -398,8 +398,8 @@ func TestMaintenanceReadsOnePageAtATime(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	if pages.most > maintenanceBatch {
-		t.Fatalf("a page or transaction loaded %d rows", pages.most)
+	if bound := max(maintenanceBatch, m.garbageBatch()); pages.most > bound {
+		t.Fatalf("a page or transaction loaded %d rows, bound %d", pages.most, bound)
 	}
 	if most := tracer.read(); most > 512 { // a deleted folder's rows, 512 a pass
 		t.Fatalf("one query returned %d rows", most)
@@ -633,8 +633,8 @@ func TestConfirmationReadsCommittedRowsWithoutALock(t *testing.T) {
 // A batch that can't be confirmed deletes nothing. Even one that uses up its
 // pass every time holds up no other: the next pass starts past it.
 func TestBatchThatCannotBeConfirmedIsNotTriedFirstAgain(t *testing.T) {
-	const n = 200
 	_, m := testServer(t)
+	n := m.garbageBatch() + 72
 	x := gcFixtureFor(t, m, n)
 	first := gcKey(x.f, 0)
 	x.s.Meta = &gcPages{testStore: m, confirmFail: func(keys []string) error {

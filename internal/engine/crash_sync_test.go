@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -76,11 +77,13 @@ func TestKillNineDuringLargeSync(t *testing.T) {
 		aOriginal[p] = content("a", i)
 		writeTreeFile(t, filepath.Join(dirA, filepath.FromSlash(p)), aOriginal[p])
 	}
+	var finalOutput bytes.Buffer
 	run := func(final bool) (*exec.Cmd, error) {
 		cmd := exec.Command(os.Args[0], "-test.run", "^TestKillChild$", "-test.count=1")
 		cmd.Env = append(os.Environ(), "KILL_CHILD=1", "SYNC_URL="+hs.URL, "SYNC_FOLDER="+f.ID, "SYNC_KEY="+hex.EncodeToString(k[:]), "SYNC_DIR="+dirA, "SYNC_STATE="+state)
 		if final {
 			cmd.Env = append(cmd.Env, "SYNC_FINAL=1")
+			cmd.Stdout, cmd.Stderr = &finalOutput, &finalOutput
 		}
 		return cmd, cmd.Start()
 	}
@@ -114,7 +117,7 @@ func TestKillNineDuringLargeSync(t *testing.T) {
 		t.Fatal(e)
 	}
 	if e = cmd.Wait(); e != nil {
-		t.Fatalf("final child: %v (seed %d)", e, seed)
+		t.Fatalf("final child: %v (seed %d)\n%s", e, seed, finalOutput.Bytes())
 	}
 	syncTree(t, b)
 	onA, onB := map[string]string{}, filesOn(t, b)

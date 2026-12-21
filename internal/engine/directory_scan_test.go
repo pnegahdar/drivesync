@@ -51,7 +51,7 @@ func legacyScan(r *Replica) (map[string]LocalFile, []string, error) {
 				return fs.SkipDir
 			}
 		}
-		if r.ignore(local, d.IsDir(), patterns) {
+		if patterns.ignore(local, d.IsDir()) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}

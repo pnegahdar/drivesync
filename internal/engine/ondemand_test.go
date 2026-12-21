@@ -918,3 +918,50 @@ func TestConcurrentFetchesShareDownloadLimit(t *testing.T) {
 		t.Fatal("staging budget leaked", r.stagingFiles, r.stagingBytes)
 	}
 }
+
+func TestDownloadURLsFolderAuthorization(t *testing.T) {
+	for _, httpMode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http=%v", httpMode), func(t *testing.T) {
+			s, _ := testServer(t)
+			client := clients(t, s, httpMode)
+			c := client(owner)
+			f, key := folderFor(t, c, Limits{MaxTotalBytes: 1 << 20})
+			other, _ := folderFor(t, c, Limits{})
+			blob := put(t, c, f, key, "file", 0, []byte("data")).BlobID
+			reader := Principal{Tenant: "other", Subject: "reader"}
+			ungranted := Principal{Tenant: "elsewhere", Subject: reader.Subject}
+			if err := c.Grant(t.Context(), f.ID, reader, Reader); err != nil {
+				t.Fatal(err)
+			}
+			for _, blobs := range [][]string{nil, {blob}} {
+				got, err := client(reader).DownloadURLs(t.Context(), f.ID, blobs)
+				if err != nil || len(got) != len(blobs) {
+					t.Fatalf("reader: %+v %v", got, err)
+				}
+				for _, tc := range []struct {
+					p  Principal
+					id string
+				}{{owner, randomID()}, {ungranted, f.ID}, {reader, other.ID}} {
+					if _, err := client(tc.p).DownloadURLs(t.Context(), tc.id, blobs); !errors.Is(err, ErrDenied) {
+						t.Fatalf("folder %q principal %v: %v", tc.id, tc.p, err)
+					}
+				}
+			}
+			if _, err := c.DownloadURLs(t.Context(), other.ID, []string{blob}); !errors.Is(err, ErrDenied) {
+				t.Fatalf("blob in another folder: %v", err)
+			}
+			if err := c.Revoke(t.Context(), f.ID, reader); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client(reader).DownloadURLs(t.Context(), f.ID, []string{blob}); !errors.Is(err, ErrDenied) {
+				t.Fatalf("revoked reader: %v", err)
+			}
+			if err := c.DeleteFolder(t.Context(), f.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.DownloadURLs(t.Context(), f.ID, []string{blob}); !errors.Is(err, ErrDenied) {
+				t.Fatalf("deleted folder: %v", err)
+			}
+		})
+	}
+}

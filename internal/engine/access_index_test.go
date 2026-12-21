@@ -68,6 +68,7 @@ func TestWaitsAreIdleAndFolderScoped(t *testing.T) {
 	c := s.Client(owner)
 	f, _ := folderFor(t, c, Limits{})
 	other, k := folderFor(t, c, Limits{})
+	drainPostgresWakes(t, m)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)

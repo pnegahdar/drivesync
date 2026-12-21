@@ -204,7 +204,7 @@ func (r *Replica) publishPlaceholder(ctx context.Context, i IndexEntry, local st
 	h := blake3.New()
 	written := &countWriter{Writer: io.MultiWriter(f, h)}
 	received := &countReader{Reader: &contextReader{ctx, stream}}
-	e = OpenContent(written, received, r.key, r.folder, row.BlobID, row.PathID)
+	e = OpenContent(written, received, r.crypto.key, r.folder, row.BlobID, row.PathID)
 	stream.Close()
 	e = storedContentError(e, received.n, row.SealedSize)
 	if e == nil && (written.n != i.Size || !equalDigest(h.Sum(nil), i.Hash)) {
@@ -284,7 +284,7 @@ func (r *Replica) placeholderRetry(i IndexEntry, e error) {
 	}
 	r.addError(fmt.Errorf("fetch %s: %w", i.Path, e))
 }
-func (r *Replica) hydrateRequested(ctx context.Context) error {
+func (r *Replica) hydrateRequested(ctx context.Context, scope *scanScope) error {
 	present := map[string]bool{".": true}
 	if !r.opts.OnDemand {
 		dirs := []IndexEntry{}
@@ -308,38 +308,56 @@ func (r *Replica) hydrateRequested(ctx context.Context) error {
 	dirs := r.newDirCache()
 	defer dirs.Close()
 	ordered := make([]IndexEntry, 0)
+	scoped := scope != nil && r.opts.OnDemand
+	var due map[string]bool
+	if scoped && len(r.retryRows) > 0 {
+		due = make(map[string]bool)
+		now := r.now()
+		for pid, row := range r.retryRows {
+			if !pullRetries(row) && !now.Before(r.retryAt[pid]) {
+				if p, ok := r.byID[indexHash(pid)]; ok {
+					due[p] = true
+				}
+			}
+		}
+	}
 	for p := range r.placeholderPaths {
 		i := r.index[p]
-		if i.Placeholder && !i.Deleted && (!i.RemoteOnly || !r.opts.OnDemand) {
+		if i.Placeholder && !i.Deleted && (!i.RemoteOnly || !r.opts.OnDemand) &&
+			(!scoped || due[p] || scope.includesFolder(path.Dir(i.Local))) {
 			ordered = append(ordered, i)
 		}
 	}
 	// Keep each parent contiguous so a scan of more than 64 folders does not
 	// churn the bounded handle cache in map iteration order.
 	sort.Slice(ordered, func(a, b int) bool { return ordered[a].Local < ordered[b].Local })
+	patterns := r.patterns()
 	for _, i := range ordered {
-		if !i.Placeholder || i.Deleted || r.ignore(i.Local, false, r.patterns()) {
+		if patterns.ignore(i.Local, false) {
 			continue
 		}
-		row := r.contentRow(i)
 		if _, busy := r.fetching[i.Path]; busy {
 			continue
 		}
+		if i.RemoteOnly {
+			if !r.remoteOnlyContainerPresent(i, present) {
+				continue
+			}
+		} else {
+			r.placeholderStats++
+			info, e := dirs.Lstat(i.Local)
+			if e != nil || !r.ownsPlaceholder(i, info) || r.opts.OnDemand && info.Mode().Perm() == 0 {
+				continue
+			}
+		}
+		row := r.contentRow(i)
 		if q, ok := r.quarantine[row.PathID]; ok && q.Version == row.Version {
 			continue
 		}
 		if r.now().Before(r.retryAt[row.PathID]) {
 			continue
 		}
-		if i.RemoteOnly {
-			if !r.opts.OnDemand && r.remoteOnlyContainerPresent(i, present) {
-				entries = append(entries, i)
-			}
-			continue
-		}
-		if info, e := dirs.Lstat(i.Local); e == nil && r.ownsPlaceholder(i, info) && (!r.opts.OnDemand || info.Mode().Perm() != 0) {
-			entries = append(entries, i)
-		}
+		entries = append(entries, i)
 	}
 	var first error
 	r.hydrateBatches(ctx, entries, false, func(i IndexEntry, s stagedDownload) {
@@ -456,7 +474,7 @@ func (r *Replica) movePlaceholder(row Row, m FileMetadata, old IndexEntry, local
 	if e := r.save(old); e != nil {
 		return e
 	}
-	pid, _ := PathID(r.key, r.folder, old.Path)
+	pid, _ := r.crypto.pathID(old.Path)
 	r.tombstones[pid] = row.Version
 	old.Path = m.Path
 	old.Local = local

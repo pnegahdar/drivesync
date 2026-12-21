@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -120,11 +121,8 @@ func watchFSEvents(ctx context.Context, dir string, changed func([]watchedPath),
 	})
 	ready := make(chan error, 1)
 	done := make(chan struct{})
+	var loopMu sync.Mutex
 	var loop uintptr
-	// The thread owns the borrowed CFRunLoopRef. Either close stops it
-	// while the thread is still pinned, or the thread retires it first.
-	// Both paths join at once before the thread can tear down the stream.
-	var once sync.Once
 	var stopping atomic.Bool
 	go func() {
 		runtime.LockOSThread()
@@ -168,28 +166,39 @@ func watchFSEvents(ctx context.Context, dir string, changed func([]watchedPath),
 		defer macEvents.stop(stream)
 		ready <- nil
 		for !stopping.Load() {
-			result := runLoop(mode, 0.25, true)
+			result := runLoop(mode, 60, true)
 			if result != cfRunLoopTimedOut && result != cfRunLoopHandledSource {
 				// Finished (no sources) and Stopped can return immediately.
 				break
 			}
 		}
-		once.Do(func() {
-			if ctx.Err() == nil {
-				failed()
-			}
-		})
+		loopMu.Lock()
+		loop = 0
+		loopMu.Unlock()
+		if !stopping.Load() && ctx.Err() == nil {
+			failed()
+		}
 	}()
 	if e := <-ready; e != nil {
 		<-done
 		return nil, "polling", e
 	}
 	closeWatch := func() {
-		once.Do(func() {
-			stopping.Store(true)
-			stopLoop(loop)
-		})
-		<-done
+		stopping.Store(true)
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			loopMu.Lock()
+			if loop != 0 {
+				stopLoop(loop)
+			}
+			loopMu.Unlock()
+			select {
+			case <-done:
+				return
+			case <-tick.C:
+			}
+		}
 	}
 	go func() {
 		select {

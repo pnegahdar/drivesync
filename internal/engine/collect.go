@@ -175,14 +175,6 @@ func (s *Server) reportMaintenance(ctx context.Context, e error) {
 // collect runs one pass. A phase that fails is reported and does not stop the
 // others. One that only runs out of time is resumed by the next pass.
 func (s *Server) collect(ctx context.Context) error {
-	release, ok, err := s.maintenance(ctx)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return nil
-	}
-	defer release()
 	d := &deletePass{}
 	for _, run := range []func(context.Context, context.Context, *deletePass) error{
 		s.retireTickets, s.retireDeletedFolders, s.collectGarbage, s.collectTombstones, s.removeDeletedFolders,
@@ -339,8 +331,10 @@ func (s *Server) collectGarbage(phase, ctx context.Context, d *deletePass) error
 	return sweep(phase, &s.cursors.garbage,
 		func(after, until string) ([]string, error) {
 			limit := s.Meta.garbageBatch()
-			if _, ok := s.Blobs.(BlobBatchDeleteStore); ok {
-				limit = min(limit, 64)
+			if _, postgres := s.Meta.(*PostgresMetaStore); !postgres {
+				if _, ok := s.Blobs.(BlobBatchDeleteStore); ok {
+					limit = min(limit, 64)
+				}
 			}
 			return s.Meta.garbagePage(phase, after, until, limit)
 		},
@@ -482,21 +476,25 @@ func (s *Server) collectTombstones(phase, ctx context.Context, d *deletePass) er
 		func(t tombstone) tombstoneKey { return t.tombstoneKey },
 		func(page []tombstone) error {
 			collected := map[string]map[string]string{}
-			for _, t := range page {
-				if d.paused || phase.Err() != nil {
-					break
+			if batch, ok := s.Blobs.(BlobBatchDeleteStore); ok {
+				collected = s.deleteTombstonePage(phase, batch, page, d)
+			} else {
+				for _, t := range page {
+					if d.paused || phase.Err() != nil {
+						break
+					}
+					s.cursors.tombstones.set(t.tombstoneKey)
+					if !d.remove(phase, func(c context.Context) error {
+						_, e := bounded(c, s, func(c context.Context) (struct{}, error) { return struct{}{}, s.Blobs.Delete(c, t.folder, t.blob) })
+						return e
+					}) {
+						continue
+					}
+					if collected[t.folder] == nil {
+						collected[t.folder] = map[string]string{}
+					}
+					collected[t.folder][t.path] = t.blob
 				}
-				s.cursors.tombstones.set(t.tombstoneKey)
-				if !d.remove(phase, func(c context.Context) error {
-					_, e := bounded(c, s, func(c context.Context) (struct{}, error) { return struct{}{}, s.Blobs.Delete(c, t.folder, t.blob) })
-					return e
-				}) {
-					continue
-				}
-				if collected[t.folder] == nil {
-					collected[t.folder] = map[string]string{}
-				}
-				collected[t.folder][t.path] = t.blob
 			}
 			for folder, blobs := range collected {
 				paths := []string{}
@@ -526,6 +524,63 @@ func (s *Server) collectTombstones(phase, ctx context.Context, d *deletePass) er
 			}
 			return nil
 		})
+}
+
+// deleteTombstonePage returns only the rows whose blobs the provider
+// confirmed absent. A partial response leaves all other charges in place.
+func (s *Server) deleteTombstonePage(phase context.Context, batch BlobBatchDeleteStore, page []tombstone, d *deletePass) map[string]map[string]string {
+	requested := map[string]map[string][]string{}
+	collected := map[string]map[string]string{}
+	folders := []string{}
+	for _, t := range page {
+		if requested[t.folder] == nil {
+			requested[t.folder] = map[string][]string{}
+			folders = append(folders, t.folder)
+		}
+		requested[t.folder][t.blob] = append(requested[t.folder][t.blob], t.path)
+	}
+	attempted := map[string]bool{}
+	for _, folder := range folders {
+		if d.paused || phase.Err() != nil {
+			break
+		}
+		byBlob := requested[folder]
+		ids := make([]string, 0, len(byBlob))
+		for id := range byBlob {
+			ids = append(ids, id)
+		}
+		attempted[folder] = true
+		deleted, err := bounded(phase, s, func(ctx context.Context) ([]string, error) {
+			return batch.DeleteBlobs(ctx, folder, ids)
+		})
+		for _, id := range deleted {
+			paths := byBlob[id]
+			if len(paths) == 0 {
+				continue
+			}
+			if collected[folder] == nil {
+				collected[folder] = map[string]string{}
+			}
+			for _, path := range paths {
+				collected[folder][path] = id
+			}
+			delete(byBlob, id)
+			d.deleted++
+		}
+		if err != nil && (phase.Err() == nil || d.deleted == 0) {
+			d.add(err)
+			d.paused = d.paused || providerUnavailable(err)
+		}
+	}
+	// Resume at the first row that hasn't been offered, even if another
+	// folder's batch also contained rows farther ahead in the page.
+	for _, t := range page {
+		if !attempted[t.folder] {
+			break
+		}
+		s.cursors.tombstones.set(t.tombstoneKey)
+	}
+	return collected
 }
 
 // removeDeletedFolders drops the records of deleted folders nothing is left of.

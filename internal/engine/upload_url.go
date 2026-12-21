@@ -73,34 +73,51 @@ func (s *Server) UploadURL(ctx context.Context, p Principal, id string, provided
 		return DirectUpload{}, ctx.Err()
 	}
 	window := directWindow(ttl, t.SealedSize)
-	e = s.transaction(ctx, p, id, false, func(m *Metadata) error {
-		if _, e := access(m, p, id, true, false); e != nil {
-			return e
-		}
-		v, ok := m.Tickets[t.ID]
-		if !ok || v.Principal != p || v.FolderID != id || v.AuthEpoch != m.Folders[id].AuthEpoch || v.BlobID != t.BlobID {
-			return ErrDenied
-		}
+	e = s.updateDirectTicket(ctx, p, id, t, func(v *Ticket) error {
 		if !v.Expires.After(s.now()) {
 			return ErrExpired
 		}
 		if v.Uploaded || v.Writing && v.Writer != directWriter {
 			return ErrBusy
 		}
-		// The URL may still start a PUT until ttl ends, and that PUT may run
-		// for the window. The lease adds ttl again for clocks and latency.
 		// An earlier URL for this claim keeps its own, longer lease.
 		v.Writing = true
 		v.Writer = directWriter
 		v.Lease = later(v.Lease, s.now().Add(window+ttl))
 		v.Expires = v.Lease
-		m.Tickets[t.ID] = v
 		return nil
 	})
 	if e != nil {
 		return DirectUpload{}, e
 	}
 	return DirectUpload{URL: u, Headers: h.Clone(), Window: window}, nil
+}
+
+// updateDirectTicket rechecks the ticket after the provider call.
+func (s *Server) updateDirectTicket(ctx context.Context, p Principal, id string, t Ticket, update func(*Ticket) error) error {
+	checked := func(v *Ticket) error {
+		if v.BlobID != t.BlobID {
+			return ErrDenied
+		}
+		return update(v)
+	}
+	if pg, ok := s.Meta.(*PostgresMetaStore); ok {
+		return pg.updateUploadTicket(ctx, p, id, t.ID, checked)
+	}
+	return s.transaction(ctx, p, id, false, func(m *Metadata) error {
+		if _, err := access(m, p, id, true, false); err != nil {
+			return err
+		}
+		v, ok := m.Tickets[t.ID]
+		if !ok || v.Principal != p || v.FolderID != id || v.AuthEpoch != m.Folders[id].AuthEpoch {
+			return ErrDenied
+		}
+		if err := checked(&v); err != nil {
+			return err
+		}
+		m.Tickets[t.ID] = v
+		return nil
+	})
 }
 
 // errStoredSize refuses a direct upload whose stored object has the wrong size
@@ -142,7 +159,24 @@ func (s *Server) UploadDone(ctx context.Context, p Principal, id string, provide
 		}
 		return fmt.Errorf("drivesync: stored size unavailable")
 	}
-	stored := e == nil && n == t.SealedSize
+	if e == nil && n == t.SealedSize {
+		ctx = context.WithValue(ctx, garbageIDsKey{}, []string{})
+		return s.updateDirectTicket(ctx, p, id, t, func(v *Ticket) error {
+			if v.Uploaded {
+				return nil
+			}
+			if !v.Writing || v.Writer != directWriter {
+				return ErrInvalid
+			}
+			// A retired ticket still carries the outstanding URL lease.
+			v.Uploaded = true
+			v.Writing = false
+			if ttl := s.reservationTTL(); !v.Expires.After(s.now().Add(ttl)) {
+				v.Expires = s.now().Add(ttl)
+			}
+			return nil
+		})
+	}
 	ctx = context.WithValue(ctx, garbageIDsKey{}, []string{id + "/" + t.BlobID})
 	var refused bool
 	e = s.transaction(ctx, p, id, false, func(m *Metadata) error {
@@ -160,22 +194,10 @@ func (s *Server) UploadDone(ctx context.Context, p Principal, id string, provide
 		if !v.Writing || v.Writer != directWriter {
 			return ErrInvalid
 		}
-		if !stored {
-			// The garbage keeps the claim's writer and lease, so the blob is
-			// deleted only once the URL can no longer put it back.
-			s.retireTicket(m, v)
-			delete(m.Tickets, t.ID)
-			refused = true
-			return nil
-		}
-		// Writer and Lease stay: if this ticket is retired before its commit,
-		// the URL can still overwrite the blob until the lease ends.
-		v.Uploaded = true
-		v.Writing = false
-		if ttl := s.reservationTTL(); !v.Expires.After(s.now().Add(ttl)) {
-			v.Expires = s.now().Add(ttl)
-		}
-		m.Tickets[t.ID] = v
+		// Keep the lease so collection waits for the URL to stop writing.
+		s.retireTicket(m, v)
+		delete(m.Tickets, t.ID)
+		refused = true
 		return nil
 	})
 	if e != nil {

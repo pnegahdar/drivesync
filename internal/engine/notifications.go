@@ -34,7 +34,43 @@ func (n *notifications) setMaxWaits(limit int) {
 	n.mu.Unlock()
 }
 
-type multiWait struct{ wake chan struct{} }
+type multiWait struct {
+	wake  chan struct{}
+	mu    sync.Mutex
+	woken map[string]struct{}
+	all   bool
+}
+
+func (w *multiWait) notify(id string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if id == "" {
+		w.all = true
+	} else if !w.all {
+		if w.woken == nil {
+			w.woken = make(map[string]struct{})
+		}
+		w.woken[id] = struct{}{}
+	}
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (w *multiWait) take() (map[string]struct{}, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	// A second signal can arrive between receiving the first and taking
+	// the set. Its folder is already included in this check.
+	select {
+	case <-w.wake:
+	default:
+	}
+	ids, all := w.woken, w.all
+	w.woken, w.all = nil, false
+	return ids, all
+}
 
 func (n *notifications) acquire(p Principal, id string) (func(), error) {
 	return n.acquireFolders(p, []FolderWait{{Folder: id}}, nil)
@@ -89,7 +125,7 @@ func (n *notifications) notify(id string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if w := n.folders[id]; w != nil {
-		w.notify()
+		w.notify(id)
 	}
 }
 
@@ -99,18 +135,15 @@ func (n *notifications) wakeAll() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for _, w := range n.folders {
-		w.notify()
+		w.notify("")
 	}
 }
 
-func (w *folderWake) notify() {
+func (w *folderWake) notify(id string) {
 	close(w.ch)
 	w.ch = make(chan struct{})
 	for sub := range w.subs {
-		select {
-		case sub.wake <- struct{}{}:
-		default:
-		}
+		sub.notify(id)
 	}
 }
 

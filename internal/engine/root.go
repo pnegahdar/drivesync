@@ -280,6 +280,16 @@ func (r *Replica) holdRoot(root *os.Root) {
 	if info, e := root.Stat("."); e == nil {
 		r.rootDev = device(info)
 	}
+	r.probeRootSpelling()
+}
+
+func (r *Replica) probeRootSpelling() {
+	r.rootExact = false
+	if _, err := r.root.Lstat(rootMarker); err != nil {
+		return
+	}
+	_, err := r.root.Lstat(strings.ToUpper(rootMarker))
+	r.rootExact = errors.Is(err, os.ErrNotExist) && rootLookupExact(r.root)
 }
 
 func samePersistentIdentity(a, b rootIdentity) bool {
@@ -385,7 +395,7 @@ func (r *Replica) deleteSafety(local map[string]LocalFile, changes scanChanges) 
 		if m := r.lastScanned; m != nil {
 			scanned = m.out[p]
 		}
-		if (scanned.Local != entry.Local || scanned.Directory || scanned.Local == "") && r.ignore(entry.Local, false, patterns) {
+		if (scanned.Local != entry.Local || scanned.Directory || scanned.Local == "") && patterns.ignore(entry.Local, false) {
 			continue
 		}
 		// Expected remote-only absence is virtual presence and does not enter

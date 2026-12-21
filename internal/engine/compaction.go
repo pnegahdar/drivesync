@@ -10,14 +10,13 @@ func (s *Server) CompactTombstones(ctx context.Context) error {
 	if s.TombstoneTTL <= 0 {
 		return nil
 	}
-	release, ok, err := s.maintenance(ctx)
-	if err != nil {
-		return err
-	}
-	if !ok {
+	return s.runMaintenance(ctx, s.compactTombstones)
+}
+
+func (s *Server) compactTombstones(ctx context.Context) error {
+	if s.TombstoneTTL <= 0 {
 		return nil
 	}
-	defer release()
 	phase, cancel := s.phase(ctx)
 	defer cancel()
 	cutoff := s.now().Add(-s.TombstoneTTL).UnixNano()

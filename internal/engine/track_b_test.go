@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -36,26 +39,11 @@ func TestTolerantHTTPReply(t *testing.T) {
 }
 
 func TestWaitManyOnlyChangedOrRevokedFolders(t *testing.T) {
-	s, _ := testServer(t)
+	s, meta := testServer(t)
 	peer := Principal{Tenant: "peer", Subject: "reader"}
 	other := s.Client(peer)
-	checked := make(chan struct{}, 1)
-	s.FolderAccess = func(_ context.Context, p Principal, ids []string) (map[string]bool, error) {
-		if p != peer || len(ids) != 50 {
-			t.Errorf("access query: %v, %v", p, ids)
-		}
-		allowed := make(map[string]bool, len(ids))
-		for _, id := range ids {
-			allowed[id] = true
-		}
-		select {
-		case checked <- struct{}{}:
-		default:
-		}
-		return allowed, nil
-	}
-	waits := make([]FolderWait, 0, 50)
-	for range 49 {
+	waits := make([]FolderWait, 0, 64)
+	for range 63 {
 		f, _ := folderFor(t, other, Limits{})
 		waits = append(waits, FolderWait{Folder: f.ID})
 	}
@@ -65,16 +53,33 @@ func TestWaitManyOnlyChangedOrRevokedFolders(t *testing.T) {
 		t.Fatal(err)
 	}
 	waits = append(waits, FolderWait{Folder: f.ID})
+	drainPostgresWakes(t, meta)
+	accessIDs := make(chan []string, 8)
+	s.FolderAccess = func(_ context.Context, p Principal, ids []string) (map[string]bool, error) {
+		if p != peer {
+			t.Errorf("access query for %v", p)
+		}
+		accessIDs <- slices.Clone(ids)
+		allowed := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			allowed[id] = true
+		}
+		return allowed, nil
+	}
+	store := meta.(interface {
+		folderVersions(context.Context, Principal, []string) (map[string]uint64, error)
+	})
+	versionIDs := make(chan []string, 8)
+	s.Meta = recordingWaitStore{MetaStore: meta, versions: func(ctx context.Context, p Principal, ids []string) (map[string]uint64, error) {
+		versionIDs <- slices.Clone(ids)
+		return store.folderVersions(ctx, p, ids)
+	}}
 	s.SetMaxWaitsPerPrincipal(1)
 	http := clients(t, s, true)(peer).(*HTTPClient)
 	ctx, cancel := context.WithTimeout(syncCtx, 5*time.Second)
 	defer cancel()
 	poll := func(change func()) FolderVersion {
 		t.Helper()
-		select {
-		case <-checked:
-		default:
-		}
 		results := make(chan wireResponse, 1)
 		go func() {
 			out, err := http.rpc(ctx, WireRequest{Op: "wait_many", Waits: waits})
@@ -83,11 +88,19 @@ func TestWaitManyOnlyChangedOrRevokedFolders(t *testing.T) {
 			}
 			results <- out
 		}()
-		select {
-		case <-checked:
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
+		check := func(ch <-chan []string, n int) {
+			t.Helper()
+			select {
+			case ids := <-ch:
+				if len(ids) != n || n == 1 && ids[0] != f.ID {
+					t.Fatalf("wanted %d folder ids, got %v", n, ids)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
 		}
+		check(accessIDs, len(waits))
+		check(versionIDs, len(waits))
 		s.wakes.mu.Lock()
 		n, subs := s.wakes.principals[principalKey(peer)], len(s.wakes.folders)
 		s.wakes.mu.Unlock()
@@ -98,6 +111,8 @@ func TestWaitManyOnlyChangedOrRevokedFolders(t *testing.T) {
 			t.Fatal(err)
 		}
 		change()
+		check(accessIDs, 1)
+		check(versionIDs, 1)
 		out := <-results
 		if len(out.Versions) != 1 || out.Versions[0].Folder != f.ID {
 			t.Fatalf("%+v", out.Versions)
@@ -122,6 +137,85 @@ func TestWaitManyOnlyChangedOrRevokedFolders(t *testing.T) {
 		if _, err := s.WaitMany(ctx, peer, invalid); !errors.Is(err, ErrInvalid) {
 			t.Fatal(err)
 		}
+	}
+}
+
+type recordingWaitStore struct {
+	MetaStore
+	versions func(context.Context, Principal, []string) (map[string]uint64, error)
+}
+
+func (s recordingWaitStore) folderVersions(ctx context.Context, p Principal, ids []string) (map[string]uint64, error) {
+	return s.versions(ctx, p, ids)
+}
+
+func TestWaitManyFinalCheckAppliesFolderPolicy(t *testing.T) {
+	s, _ := testServer(t)
+	a, _ := folderFor(t, s.Client(owner), Limits{})
+	b, _ := folderFor(t, s.Client(owner), Limits{})
+	type finalCheckKey struct{}
+	var checks atomic.Int32
+	s.FolderAccess = func(ctx context.Context, _ Principal, ids []string) (map[string]bool, error) {
+		if ctx.Value(finalCheckKey{}) == nil {
+			return map[string]bool{a.ID: true, b.ID: true}, nil
+		}
+		if !slices.Equal(ids, []string{a.ID, b.ID}) {
+			t.Errorf("final policy checked %v", ids)
+		}
+		checks.Add(1)
+		return map[string]bool{a.ID: true}, nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
+	defer cancel()
+	got, err := s.waitMany(ctx, context.WithValue(t.Context(), finalCheckKey{}, true), owner, []FolderWait{{Folder: a.ID}, {Folder: b.ID}})
+	if err != nil || len(got) != 1 || got[0].Folder != b.ID || !errors.Is(decodeError(got[0].Error), ErrDenied) || checks.Load() != 1 {
+		t.Fatalf("results %+v, error %v, policy checks %d", got, err, checks.Load())
+	}
+}
+
+func TestHTTPWaitHubDeniedAfterSuccess(t *testing.T) {
+	for _, established := range []bool{false, true} {
+		t.Run(fmt.Sprint(established), func(t *testing.T) {
+			var many, single atomic.Int32
+			host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req WireRequest
+				if err := DecodeWire(r.Body, &req); err != nil {
+					t.Error(err)
+					return
+				}
+				out := wireResponse{Version: req.After}
+				switch req.Op {
+				case "wait_many":
+					n := many.Add(1)
+					if !established || n == 2 {
+						out.Error = encodeError(ErrDenied)
+					}
+				case "wait":
+					single.Add(1)
+				default:
+					t.Errorf("unexpected RPC %q", req.Op)
+				}
+				_ = json.NewEncoder(w).Encode(out)
+			}))
+			defer host.Close()
+			c := NewHTTPClient(host.URL, nil)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			for n := range 3 {
+				v, err := c.Wait(ctx, randomID(), 17)
+				if established && n == 1 {
+					if !errors.Is(err, ErrDenied) {
+						t.Fatal(err)
+					}
+				} else if err != nil || v != 17 {
+					t.Fatal(v, err)
+				}
+			}
+			if established && (many.Load() != 3 || single.Load() != 0) ||
+				!established && (many.Load() != 1 || single.Load() != 3) {
+				t.Fatalf("wait_many=%d wait=%d", many.Load(), single.Load())
+			}
+		})
 	}
 }
 
@@ -486,5 +580,151 @@ func TestHTTPWaitManyFolderPolicyFailsClosed(t *testing.T) {
 	deny.Store(true)
 	if v, e := gated.Wait(ctx, f.ID, 0); v != 0 || !errors.Is(e, ErrDenied) {
 		t.Fatal(v, e)
+	}
+}
+
+func TestGetFolderMatchesListWithTransfers(t *testing.T) {
+	s, _ := testServer(t)
+	c := s.Client(owner)
+	f, key := folderFor(t, c, Limits{MaxTotalBytes: 1 << 20})
+	first := put(t, c, f, key, "file", 0, []byte("first"))
+	put(t, c, f, key, "file", first.Version, []byte("replacement"))
+	pid, _ := PathID(key, f.ID, "reserved")
+	if _, err := c.Reserve(t.Context(), f.ID, UploadRequest{PathID: pid, SealedSize: 100}); err != nil {
+		t.Fatal(err)
+	}
+	reader := Principal{Tenant: "other", Subject: "reader"}
+	if err := c.Grant(t.Context(), f.ID, reader, Reader); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []Principal{owner, reader} {
+		c := s.Client(p)
+		folder, err := c.GetFolder(t.Context(), f.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := c.ListFolders(t.Context())
+		if err != nil || len(list) != 1 {
+			t.Fatalf("list: %+v %v", list, err)
+		}
+		if !reflect.DeepEqual(folder, list[0]) || folder.Usage.Reserved == 0 || folder.Usage.GarbageRows != 1 {
+			t.Fatalf("get: %+v\nlist: %+v", folder, list[0])
+		}
+	}
+}
+
+type tombstoneBatchStore struct {
+	*MemoryBlobStore
+	single, batch, removed int
+}
+
+func (b *tombstoneBatchStore) Delete(ctx context.Context, folder, blob string) error {
+	b.single++
+	return b.MemoryBlobStore.Delete(ctx, folder, blob)
+}
+
+func (b *tombstoneBatchStore) DeleteBlobs(ctx context.Context, folder string, ids []string) ([]string, error) {
+	b.batch++
+	for _, id := range ids {
+		if err := b.MemoryBlobStore.Delete(ctx, folder, id); err != nil {
+			return nil, err
+		}
+		b.removed++
+	}
+	return ids, nil
+}
+
+func TestTombstonesDeleteByFolderInBatches(t *testing.T) {
+	s, meta := testServer(t)
+	s.TombstoneTTL = -1
+	b := &tombstoneBatchStore{MemoryBlobStore: NewMemoryBlobStore()}
+	s.Blobs = b
+	c := s.Client(owner)
+	var folders []Folder
+	for range 3 {
+		f, _ := folderFor(t, c, Limits{})
+		folders = append(folders, f)
+		err := meta.Transaction(maintenanceScope(t.Context(), f.ID, nil, []string{}, []string{}), func(m *Metadata) error {
+			for i := range 100 {
+				pid := fmt.Sprintf("%064x", i)
+				m.Files[f.ID][pid] = Row{FolderID: f.ID, PathID: pid, BlobID: randomID(), SealedSize: 23, Version: 1, Deleted: true, DeletedAt: int64(i + 1)}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.CollectGarbage(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if b.single != 0 || b.batch > 9 || b.removed != 300 {
+		t.Fatalf("single=%d batch=%d removed=%d", b.single, b.batch, b.removed)
+	}
+	for _, f := range folders {
+		got, err := c.GetFolder(t.Context(), f.ID)
+		if err != nil || got.Usage.Rows != 100 || got.Usage.Bytes != 100*RowCost {
+			t.Fatalf("remaining charges: %+v %v", got.Usage, err)
+		}
+	}
+}
+
+func TestDeleteGarbageBatchSettlesUnheldCharges(t *testing.T) {
+	for _, allocated := range []bool{false, true} {
+		t.Run(fmt.Sprint(allocated), func(t *testing.T) {
+			s, meta := testServer(t)
+			c := s.Client(owner)
+			f, _ := folderFor(t, c, Limits{MaxTotalBytes: 1 << 20})
+			if allocated {
+				if err := c.Grant(t.Context(), f.ID, Principal{Tenant: "other", Subject: "reader"}, Reader); err != nil {
+					t.Fatal(err)
+				}
+			}
+			first, held := f.ID+"/"+randomID(), f.ID+"/"+randomID()
+			if err := meta.Transaction(maintenanceScope(t.Context(), f.ID, []string{}, []string{}, []string{first, held}), func(m *Metadata) error {
+				m.Garbage[first] = Garbage{FolderID: f.ID, BlobID: first[33:], Owner: owner, Size: 110}
+				m.Garbage[held] = Garbage{FolderID: f.ID, BlobID: held[33:], Owner: owner, Size: 130}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			account := func() Account {
+				t.Helper()
+				var row *sql.Row
+				switch store := meta.(type) {
+				case *PostgresMetaStore:
+					row = store.db.QueryRow("SELECT data FROM "+store.tbl("accounts")+" WHERE id=$1", principalKey(owner))
+				case *SQLiteMetaStore:
+					row = store.db.QueryRow("SELECT data FROM accounts WHERE id=?", principalKey(owner))
+				}
+				var data []byte
+				if err := row.Scan(&data); err != nil {
+					t.Fatal(err)
+				}
+				var a Account
+				if err := json.Unmarshal(data, &a); err != nil {
+					t.Fatal(err)
+				}
+				return a
+			}
+			want := account()
+			if !allocated {
+				want.Bytes -= 110
+				want.Rows--
+			}
+			batch := meta.(interface {
+				deleteGarbageBatch(context.Context, string, []string, func(string) bool) error
+			})
+			if err := batch.deleteGarbageBatch(t.Context(), f.ID, []string{first, held}, func(id string) bool { return id == held }); err != nil {
+				t.Fatal(err)
+			}
+			got, err := c.GetFolder(t.Context(), f.ID)
+			if err != nil || got.Usage.Bytes != 130 || got.Usage.GarbageRows != 1 {
+				t.Fatalf("remaining charges: %+v %v", got.Usage, err)
+			}
+			if got := account(); got != want {
+				t.Fatalf("account %+v, want %+v", got, want)
+			}
+		})
 	}
 }

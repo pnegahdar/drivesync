@@ -18,11 +18,13 @@ import (
 )
 
 type statementCounter struct {
-	count    atomic.Int64
-	selected atomic.Int64
+	roundTrips atomic.Int64
+	count      atomic.Int64
+	selected   atomic.Int64
 }
 
 func (c *statementCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	c.roundTrips.Add(1)
 	switch strings.ToLower(q.SQL) {
 	case "begin", "commit", "rollback", "begin isolation level read committed", "begin isolation level repeatable read read only":
 	default:
@@ -51,6 +53,40 @@ func awaitPostgresListener(t *testing.T, pg *PostgresMetaStore) {
 			return
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// drainPostgresWakes gives setup commits a chance to reach LISTEN before
+// starting a test that counts queries caused by subsequent notifications.
+func drainPostgresWakes(t *testing.T, meta testStore) {
+	t.Helper()
+	pg, ok := meta.(*PostgresMetaStore)
+	if !ok {
+		return
+	}
+	awaitPostgresListener(t, pg)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sentinel := randomID()
+	sub := &multiWait{wake: make(chan struct{}, 1)}
+	release, err := pg.wakes.acquireFolders(owner, []FolderWait{{Folder: sentinel}}, sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	for {
+		if _, err := pg.db.ExecContext(ctx, "SELECT pg_notify($1, $2)", pg.channel, sentinel); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-sub.wake:
+			ids, _ := sub.take()
+			if _, seen := ids[sentinel]; seen {
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("Postgres listener did not drain setup notifications")
+		}
 	}
 }
 
@@ -214,12 +250,12 @@ func TestPostgresTransferStatementBudgets(t *testing.T) {
 		blobs[i] = fmt.Sprintf("%032x", i)
 		return Row{BlobID: blobs[i], Version: 1}
 	})
-	statements.count.Store(0)
+	statements.roundTrips.Store(0)
 	urls, err := c.DownloadURLs(syncCtx, f.ID, blobs)
 	if err != nil || len(urls) != len(blobs) {
 		t.Fatal(len(urls), err)
 	}
-	if n := statements.count.Load(); n > 3 || n < 2 {
+	if n := statements.roundTrips.Load(); n != 1 {
 		t.Fatalf("256-blob DownloadURLs executed %d queries", n)
 	} else {
 		t.Logf("256-blob DownloadURLs executed %d queries", n)
@@ -432,5 +468,184 @@ func TestPostgresConcurrentStartupRepairsInvalidIndex(t *testing.T) {
 	var valid bool
 	if err := db.QueryRow("SELECT indisvalid FROM pg_index WHERE indexrelid=$1::regclass", index).Scan(&valid); err != nil || !valid {
 		t.Fatal(valid, err)
+	}
+}
+
+func TestPostgresRoundTripBudgets(t *testing.T) {
+	pg, counter := smallPostgresPool(t)
+	blobs := newUploadURLStore(t, NewMemoryBlobStore())
+	s := NewServer(pg, blobs)
+	c := s.Client(owner)
+	f, key := folderFor(t, c, Limits{})
+	var ticket Ticket
+	check := func(name string, limit int64, fn func() error) {
+		t.Helper()
+		before := counter.roundTrips.Load()
+		if err := fn(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		n := counter.roundTrips.Load() - before
+		t.Logf("%s: %d round trips", name, n)
+		if n > limit {
+			t.Errorf("%s exceeded its %d round-trip budget", name, limit)
+		}
+	}
+	check("GetFolder", 1, func() error { _, err := c.GetFolder(syncCtx, f.ID); return err })
+	body := []byte("stored bytes")
+	path, err := PathID(key, f.ID, "file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata, err := SealMetadata(key, f.ID, path, FileMetadata{Path: "file"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("Reserve", 13, func() (err error) {
+		ticket, err = c.Reserve(syncCtx, f.ID, UploadRequest{PathID: path, SealedSize: int64(len(body)), MetadataBytes: int64(len(metadata))})
+		return err
+	})
+	check("UploadURL", 7, func() error { _, err := c.UploadURL(syncCtx, f.ID, ticket); return err })
+	if _, err := blobs.BlobStore.Put(syncCtx, f.ID, ticket.BlobID, bytes.NewReader(body)); err != nil {
+		t.Fatal(err)
+	}
+	check("UploadDone", 7, func() error { return c.UploadDone(syncCtx, f.ID, ticket) })
+	mut := []Mutation{{PathID: path, TicketID: ticket.ID, Metadata: metadata}}
+	check("commitSizes", 6, func() error { _, err := s.commitSizes(syncCtx, owner, f.ID, mut); return err })
+	check("Commit", 15, func() error { _, err := c.Commit(syncCtx, f.ID, mut); return err })
+}
+
+func TestPostgresTicketTransitionsBypassLegacyOwnerLock(t *testing.T) {
+	pg, _ := smallPostgresPool(t)
+	pg.db.SetMaxOpenConns(5)
+	blobs := newUploadURLStore(t, NewMemoryBlobStore())
+	s := NewServer(pg, blobs)
+	now := time.Now()
+	s.Now = func() time.Time { return now }
+	c := s.Client(owner)
+	f, _ := folderFor(t, c, Limits{})
+	other, _ := folderFor(t, c, Limits{})
+	request := UploadRequest{PathID: strings.Repeat("a", 64), SealedSize: 1}
+	ticket, err := c.Reserve(syncCtx, f.ID, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewing, err := c.Reserve(syncCtx, other.ID, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(3 * time.Minute)
+	// Same class and identity as v0.5.7, on a different pooled session.
+	lock := holdFolderLock(t, pg.db, pg.schema, 2, principalKey(owner))
+	defer lock.Rollback()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	u, err := c.UploadURL(ctx, f.ID, ticket)
+	if err != nil || u.URL == "" {
+		t.Fatalf("UploadURL: %+v %v", u, err)
+	}
+	if _, err := blobs.BlobStore.Put(ctx, f.ID, ticket.BlobID, strings.NewReader("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.UploadDone(ctx, f.ID, ticket); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.renew(ctx, owner, other.ID, renewing.ID); err != nil {
+		t.Fatal(err)
+	}
+	current, err := s.ticket(ctx, owner, other.ID, renewing.ID)
+	if err != nil || !current.Expires.After(renewing.Expires) {
+		t.Fatalf("renew: %v %v", current.Expires, err)
+	}
+	waiting := make(chan error, 1)
+	go func() {
+		_, err := c.Reserve(ctx, f.ID, UploadRequest{PathID: strings.Repeat("b", 64), SealedSize: 1})
+		waiting <- err
+	}()
+	var blocked bool
+	for !blocked && ctx.Err() == nil {
+		err := pg.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks
+WHERE locktype='advisory' AND classid=2 AND objid=hashtext($1)::oid AND NOT granted)`, advisoryIdentity(pg.schema, principalKey(owner))).Scan(&blocked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !blocked {
+			select {
+			case err := <-waiting:
+				t.Fatalf("Reserve finished under the legacy lock: %v", err)
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}
+	if !blocked {
+		t.Fatal("Reserve did not wait for the legacy owner lock")
+	}
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-waiting; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPostgresChangesCursorUsesTupleIndexCondition(t *testing.T) {
+	pg, _ := smallPostgresPool(t)
+	f, _ := folderFor(t, NewServer(pg, NewMemoryBlobStore()).Client(owner), Limits{})
+	seedPostgresFileRows(t, pg, f.ID, 10000, func(int) Row { return Row{Version: 7} })
+	if _, err := pg.db.Exec("ANALYZE " + pg.tbl("files")); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pg.readTx(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(t.Context(), "EXPLAIN (ANALYZE, COSTS OFF) "+pg.incrementalChangesSQL(), f.ID, 5, 7, 7, fmt.Sprintf("%064x", 9000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var condition bool
+	var plan strings.Builder
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintln(&plan, line)
+		if strings.Contains(line, "Index Cond:") && strings.Contains(line, "ROW(") && strings.Contains(line, " > ") {
+			condition = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got := plan.String(); !condition || !strings.Contains(got, "files_version") || strings.Contains(got, "Filter:") {
+		t.Fatalf("cursor was not an index condition:\n%s", got)
+	}
+}
+
+func TestPostgresGarbageBatchRoundTripBudget(t *testing.T) {
+	pg, counter := smallPostgresPool(t)
+	f, _ := folderFor(t, NewServer(pg, NewMemoryBlobStore()).Client(owner), Limits{})
+	var ids []string
+	for range 256 {
+		ids = append(ids, f.ID+"/"+randomID())
+	}
+	if err := pg.Transaction(maintenanceScope(t.Context(), f.ID, []string{}, []string{}, ids), func(m *Metadata) error {
+		for _, id := range ids {
+			m.Garbage[id] = Garbage{FolderID: f.ID, BlobID: id[33:], Owner: owner, Size: 100}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := counter.roundTrips.Load()
+	if err := pg.deleteGarbageBatch(t.Context(), f.ID, ids, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := counter.roundTrips.Load() - before; n > 8 {
+		t.Fatalf("garbage batch used %d round trips", n)
+	} else {
+		t.Logf("256 garbage rows settled in %d round trips", n)
 	}
 }

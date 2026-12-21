@@ -70,7 +70,23 @@ func deviceNumberChangeOnRemount(t *testing.T, moved bool) {
 	qaUnmount(t, mOther)
 	qaUnmount(t, mShared)
 	mountImage(t, shared, mShared) // plugged in first this time
-	after, _ := os.Stat(dir)
+	after, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; device(before) == device(after) && attempt < 3; attempt++ {
+		// A concurrent disk-image test can consume the earlier free device
+		// number. Keep an extra image attached so the next remount can use
+		// a different one.
+		qaUnmount(t, mShared)
+		name := fmt.Sprintf("qa-filler-%d", attempt)
+		mountImage(t, diskImage(t, name), filepath.Join(mounts, name))
+		mountImage(t, shared, mShared)
+		after, err = os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Logf("st_dev before=%v after=%v", before.Sys(), after.Sys())
 	if device(before) == device(after) || inodeOf(before) != inodeOf(after) {
 		t.Fatalf("remount kept st_dev %d or changed inode %d -> %d; the test needs a renumbered volume", device(after), inodeOf(before), inodeOf(after))

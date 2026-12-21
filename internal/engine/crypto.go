@@ -12,9 +12,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"path"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -99,12 +99,32 @@ func NormalizePath(s string) (string, error) {
 	}
 	return s, nil
 }
+
+type folderCrypto struct {
+	key      FolderKey
+	folder   string
+	pathKey  []byte
+	metadata cipher.AEAD
+}
+
+func newFolderCrypto(k FolderKey, folder string) folderCrypto {
+	return folderCrypto{k, folder, subkey(k, "path", folder), aead(subkey(k, "metadata", folder))}
+}
+
 func PathID(k FolderKey, folder, p string) (string, error) {
+	return pathID(subkey(k, "path", folder), p)
+}
+
+func (c folderCrypto) pathID(p string) (string, error) {
+	return pathID(c.pathKey, p)
+}
+
+func pathID(key []byte, p string) (string, error) {
 	n, e := NormalizePath(p)
 	if e != nil {
 		return "", e
 	}
-	h := hmac.New(sha256.New, subkey(k, "path", folder))
+	h := hmac.New(sha256.New, key)
 	h.Write([]byte(n))
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -117,12 +137,20 @@ type FileMetadata struct {
 	Hash         string
 }
 
+func sealedMetadataSize(m FileMetadata) (int64, error) {
+	data, err := json.Marshal(m)
+	return int64(len(data)) + 28, err // 12-byte GCM nonce and 16-byte tag
+}
+
 func SealMetadata(k FolderKey, folder, pid string, m FileMetadata) ([]byte, error) {
-	n, e := NormalizePath(m.Path)
+	return newFolderCrypto(k, folder).sealMetadata(pid, m)
+}
+
+func (c folderCrypto) sealMetadata(pid string, m FileMetadata) ([]byte, error) {
+	id, e := c.pathID(m.Path)
 	if e != nil {
 		return nil, e
 	}
-	id, _ := PathID(k, folder, n)
 	if id != pid {
 		return nil, ErrInvalid
 	}
@@ -130,28 +158,32 @@ func SealMetadata(k FolderKey, folder, pid string, m FileMetadata) ([]byte, erro
 	if e != nil {
 		return nil, e
 	}
-	a := aead(subkey(k, "metadata", folder))
+	a := c.metadata
 	nonce := make([]byte, a.NonceSize())
 	if _, e = rand.Read(nonce); e != nil {
 		return nil, e
 	}
-	return a.Seal(nonce, nonce, b, []byte(folder+"/"+pid)), nil
+	return a.Seal(nonce, nonce, b, []byte(c.folder+"/"+pid)), nil
 }
 func OpenMetadata(k FolderKey, folder string, row Row) (FileMetadata, error) {
+	return newFolderCrypto(k, folder).openMetadata(row)
+}
+
+func (c folderCrypto) openMetadata(row Row) (FileMetadata, error) {
 	var m FileMetadata
-	a := aead(subkey(k, "metadata", folder))
-	if row.FolderID != folder || len(row.Metadata) < a.NonceSize() {
+	a := c.metadata
+	if row.FolderID != c.folder || len(row.Metadata) < a.NonceSize() {
 		return m, ErrIntegrity
 	}
 	nonce := row.Metadata[:a.NonceSize()]
-	b, e := a.Open(nil, nonce, row.Metadata[a.NonceSize():], []byte(folder+"/"+row.PathID))
+	b, e := a.Open(nil, nonce, row.Metadata[a.NonceSize():], []byte(c.folder+"/"+row.PathID))
 	if e != nil {
 		return m, ErrIntegrity
 	}
 	if json.Unmarshal(b, &m) != nil {
 		return m, ErrIntegrity
 	}
-	id, e := PathID(k, folder, m.Path)
+	id, e := c.pathID(m.Path)
 	if e != nil || id != row.PathID || (m.BlobID != row.BlobID && !(row.Deleted && row.BlobID == "")) || m.Size < 0 || m.Mode & ^uint32(0777) != 0 {
 		return m, ErrIntegrity
 	}
@@ -167,17 +199,76 @@ func SealedSize(n int64) int64 {
 	}
 	return 20 + n + ((n+ChunkSize-1)/ChunkSize)*21 + 21
 }
+
+const contentKeyInfo = "drivesync/v1/content/"
+
+// Content keys use RFC 5869 with SHA-256 and request exactly one hash-sized
+// block. The inputs have fixed bounds after folder, blob and path validation.
+// Keep the two short HMAC inputs on the stack for each new stream.
 func contentAEAD(k FolderKey, folder, blob, pid string, header []byte) cipher.AEAD {
-	base := subkey(k, "content/"+blob+"/"+pid, folder)
-	key, e := hkdf.Key(sha256.New, base, header[4:], "drivesync/v1/content-stream", 32)
-	if e != nil {
-		panic(e)
+	var info [len(contentKeyInfo) + 32 + 1 + 64]byte
+	n := copy(info[:], contentKeyInfo)
+	n += copy(info[n:], blob)
+	info[n] = '/'
+	n++
+	n += copy(info[n:], pid)
+	var folderSalt, streamSalt [32]byte
+	copy(folderSalt[:], folder)
+	copy(streamSalt[:], header[4:])
+	base := hkdfContentKey(k, folderSalt, info[:n])
+	key := hkdfContentKey(base, streamSalt, []byte("drivesync/v1/content-stream"))
+	return aead(key[:])
+}
+
+func hkdfContentKey(secret, salt [32]byte, info []byte) [32]byte {
+	prk := contentHMAC(salt, secret[:])
+	var block [len(contentKeyInfo) + 32 + 1 + 64 + 1]byte
+	copy(block[:], info)
+	block[len(info)] = 1
+	return contentHMAC(prk, block[:len(info)+1])
+}
+
+// contentHMAC is RFC 2104 HMAC-SHA256 for the short keys and messages used
+// above. A 16-byte salt and its zero-padded 32-byte form have the same HMAC pad.
+func contentHMAC(key [32]byte, message []byte) [32]byte {
+	var inner [sha256.BlockSize + len(contentKeyInfo) + 32 + 1 + 64 + 1]byte
+	var outer [sha256.BlockSize + sha256.Size]byte
+	copy(inner[:], key[:])
+	copy(outer[:], key[:])
+	for i := range sha256.BlockSize {
+		inner[i] ^= 0x36
+		outer[i] ^= 0x5c
 	}
-	return aead(key)
+	copy(inner[sha256.BlockSize:], message)
+	digest := sha256.Sum256(inner[:sha256.BlockSize+len(message)])
+	copy(outer[sha256.BlockSize:], digest[:])
+	return sha256.Sum256(outer[:])
 }
-func chunkAD(folder, blob, pid string, index uint64, final byte, header []byte) []byte {
-	return append([]byte(fmt.Sprintf("%s/%s/%s/%d/%d/", folder, blob, pid, index, final)), header...)
+
+// chunkBinding reuses the nonce and associated-data storage for one stream.
+type chunkBinding struct {
+	header []byte
+	aad    []byte
+	prefix int
+	nonce  [12]byte
 }
+
+func newChunkBinding(folder, blob, pid string, header []byte) chunkBinding {
+	prefix := folder + "/" + blob + "/" + pid + "/"
+	aad := make([]byte, len(prefix), len(prefix)+20+3+len(header))
+	copy(aad, prefix)
+	b := chunkBinding{header: header, aad: aad, prefix: len(prefix)}
+	copy(b.nonce[:4], header[4:8])
+	return b
+}
+
+func (b *chunkBinding) next(index uint64, final byte) ([]byte, []byte) {
+	binary.BigEndian.PutUint64(b.nonce[4:], index)
+	aad := strconv.AppendUint(b.aad[:b.prefix], index, 10)
+	aad = append(aad, '/', '0'+final, '/')
+	return b.nonce[:], append(aad, b.header...)
+}
+
 func SealContent(w io.Writer, r io.Reader, k FolderKey, folder, blob, pid string) error {
 	if !validID(folder) || !validID(blob) || !validPathID(pid) {
 		return ErrInvalid
@@ -187,40 +278,39 @@ func SealContent(w io.Writer, r io.Reader, k FolderKey, folder, blob, pid string
 	if _, e := rand.Read(header[4:]); e != nil {
 		return e
 	}
+	return sealContent(w, r, k, folder, blob, pid, header)
+}
+
+func sealContent(w io.Writer, r io.Reader, k FolderKey, folder, blob, pid string, header []byte) error {
 	a := contentAEAD(k, folder, blob, pid, header)
 	if e := writeAll(w, header); e != nil {
 		return e
 	}
-	buf := make([]byte, ChunkSize)
+	binding := newChunkBinding(folder, blob, pid, header)
+	frame := make([]byte, 5+ChunkSize+16)
 	var idx uint64
 	for {
-		n, e := io.ReadFull(r, buf)
+		n, e := io.ReadFull(r, frame[5:5+ChunkSize])
 		if e != nil && e != io.EOF && e != io.ErrUnexpectedEOF {
 			return e
 		}
 		if n > 0 {
-			if err := writeChunk(w, a, header, folder, blob, pid, idx, 0, buf[:n]); err != nil {
+			if err := writeChunk(w, a, &binding, frame, idx, 0, n); err != nil {
 				return err
 			}
 			idx++
 		}
 		if e != nil {
-			return writeChunk(w, a, header, folder, blob, pid, idx, 1, nil)
+			return writeChunk(w, a, &binding, frame, idx, 1, 0)
 		}
 	}
 }
-func writeChunk(w io.Writer, a cipher.AEAD, header []byte, folder, blob, pid string, idx uint64, final byte, p []byte) error {
-	nonce := make([]byte, 12)
-	copy(nonce, header[4:])
-	binary.BigEndian.PutUint64(nonce[4:], idx)
-	sealed := a.Seal(nil, nonce, p, chunkAD(folder, blob, pid, idx, final, header))
-	frame := make([]byte, 5)
-	binary.BigEndian.PutUint32(frame, uint32(len(sealed)))
+
+func writeChunk(w io.Writer, a cipher.AEAD, binding *chunkBinding, frame []byte, idx uint64, final byte, n int) error {
+	nonce, aad := binding.next(idx, final)
+	binary.BigEndian.PutUint32(frame, uint32(n+a.Overhead()))
 	frame[4] = final
-	if e := writeAll(w, frame); e != nil {
-		return e
-	}
-	return writeAll(w, sealed)
+	return writeAll(w, a.Seal(frame[:5], nonce, frame[5:5+n], aad))
 }
 
 // OpenContent only promises integrity on successful return. Callers must stage output before publishing it.
@@ -236,9 +326,11 @@ func OpenContent(w io.Writer, r io.Reader, k FolderKey, folder, blob, pid string
 		return ErrIntegrity
 	}
 	a := contentAEAD(k, folder, blob, pid, header)
+	binding := newChunkBinding(folder, blob, pid, header)
+	buf := make([]byte, 5+ChunkSize+16)
+	frame := buf[:5]
 	var idx uint64
 	for {
-		frame := make([]byte, 5)
 		if _, e := io.ReadFull(r, frame); e != nil {
 			return contentReadError(e)
 		}
@@ -247,21 +339,18 @@ func OpenContent(w io.Writer, r io.Reader, k FolderKey, folder, blob, pid string
 		if n < 16 || n > ChunkSize+16 || final > 1 || (final == 1 && n != 16) || (final == 0 && n == 16) {
 			return ErrIntegrity
 		}
-		sealed := make([]byte, n)
+		sealed := buf[5 : 5+n]
 		if _, e := io.ReadFull(r, sealed); e != nil {
 			return contentReadError(e)
 		}
-		nonce := make([]byte, 12)
-		copy(nonce, header[4:])
-		binary.BigEndian.PutUint64(nonce[4:], idx)
-		p, e := a.Open(nil, nonce, sealed, chunkAD(folder, blob, pid, idx, final, header))
+		nonce, aad := binding.next(idx, final)
+		p, e := a.Open(sealed[:0], nonce, sealed, aad)
 		if e != nil {
 			return ErrIntegrity
 		}
 		if final == 1 {
-			var trailing [1]byte
 			for empty := 0; empty < 100; empty++ {
-				n, e := r.Read(trailing[:])
+				n, e := r.Read(buf[:1])
 				if n != 0 {
 					return ErrIntegrity
 				}

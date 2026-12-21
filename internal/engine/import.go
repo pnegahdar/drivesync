@@ -94,7 +94,7 @@ type importer struct {
 	c       Client
 	pages   exportPageReader
 	id      string
-	key     FolderKey
+	crypto  folderCrypto
 	session string
 	result  func(string, ImportOutcome) error
 
@@ -137,7 +137,7 @@ func ImportFolder(ctx context.Context, c Client, id string, key FolderKey, sessi
 	if err = CheckKey(key, folder.KeyCheck); err != nil {
 		return err
 	}
-	im := &importer{c: c, pages: pages, id: id, key: key, session: session, result: result,
+	im := &importer{c: c, pages: pages, id: id, crypto: newFolderCrypto(key, id), session: session, result: result,
 		planFiles: map[string]bool{}, planDirs: map[string]bool{}, held: map[string]Ticket{}}
 	defer func() {
 		// Retire every ticket that can't have landed. An in-doubt batch is left
@@ -177,7 +177,7 @@ func (im *importer) index(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err = CheckKey(im.key, folder.KeyCheck); err != nil {
+	if err = CheckKey(im.crypto.key, folder.KeyCheck); err != nil {
 		return err
 	}
 	rows := map[string]importRow{}
@@ -196,7 +196,7 @@ func (im *importer) index(ctx context.Context) error {
 			}
 			r := importRow{version: row.Version, deleted: row.Deleted, blob: row.BlobID}
 			if !row.Deleted {
-				meta, err := OpenMetadata(im.key, im.id, row)
+				meta, err := im.crypto.openMetadata(row)
 				if err != nil {
 					return ErrIntegrity
 				}
@@ -243,7 +243,7 @@ func (im *importer) add(ctx context.Context, e ImportEntry, tries int) error {
 	if e.Directory && (im.liveFiles[p] || im.planFiles[p]) || !e.Directory && (im.liveDirs[p] || im.planDirs[p]) {
 		return im.reject(p, importReasonOccupied)
 	}
-	pid, err := PathID(im.key, im.id, p)
+	pid, err := im.crypto.pathID(p)
 	if err != nil {
 		return im.reject(p, importReasonName)
 	}
@@ -383,11 +383,11 @@ func sourceError(ctx context.Context, e error) error {
 // write reserves, uploads, and queues one entry, then flushes a full batch.
 func (im *importer) write(ctx context.Context, p *importPending, tries int) error {
 	e := p.entry
-	preview, err := SealMetadata(im.key, im.id, p.pid, FileMetadata{Path: e.Path, BlobID: strings.Repeat("0", 32), Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: placeholderHash(e)})
+	metadataBytes, err := sealedMetadataSize(FileMetadata{Path: e.Path, BlobID: strings.Repeat("0", 32), Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: placeholderHash(e)})
 	if err != nil {
 		return im.reject(e.Path, importReasonName)
 	}
-	request := UploadRequest{SessionID: im.session, PathID: p.pid, BaseVersion: p.base, SealedSize: SealedSize(e.Size), MetadataBytes: int64(len(preview))}
+	request := UploadRequest{SessionID: im.session, PathID: p.pid, BaseVersion: p.base, SealedSize: SealedSize(e.Size), MetadataBytes: metadataBytes}
 	t, err := im.c.Reserve(ctx, im.id, request)
 	if errors.Is(err, ErrBusy) {
 		if err = importSleep(ctx, ImportBusyWait); err != nil {
@@ -427,7 +427,7 @@ func (im *importer) write(ctx context.Context, p *importPending, tries int) erro
 		}
 		return err
 	}
-	sealed, err := SealMetadata(im.key, im.id, p.pid, FileMetadata{Path: e.Path, BlobID: t.BlobID, Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: hash})
+	sealed, err := im.crypto.sealMetadata(p.pid, FileMetadata{Path: e.Path, BlobID: t.BlobID, Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: hash})
 	if err != nil {
 		return err
 	}
@@ -480,7 +480,7 @@ func (im *importer) upload(ctx context.Context, p *importPending) (string, error
 	pr, pw := io.Pipe()
 	sealed := make(chan error, 1)
 	go func() {
-		e := SealContent(pw, io.TeeReader(exact, h), im.key, im.id, p.ticket.BlobID, p.pid)
+		e := SealContent(pw, io.TeeReader(exact, h), im.crypto.key, im.id, p.ticket.BlobID, p.pid)
 		_ = pw.CloseWithError(e)
 		sealed <- e
 	}()
@@ -643,11 +643,11 @@ func commitRefused(err error) bool {
 // second expiry rejects it, and commits it alone.
 func (im *importer) rewrite(ctx context.Context, p *importPending) error {
 	e := p.entry
-	preview, err := SealMetadata(im.key, im.id, p.pid, FileMetadata{Path: e.Path, BlobID: strings.Repeat("0", 32), Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: placeholderHash(e)})
+	metadataBytes, err := sealedMetadataSize(FileMetadata{Path: e.Path, BlobID: strings.Repeat("0", 32), Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: placeholderHash(e)})
 	if err != nil {
 		return err
 	}
-	t, err := im.c.Reserve(ctx, im.id, UploadRequest{SessionID: im.session, PathID: p.pid, BaseVersion: p.base, SealedSize: SealedSize(e.Size), MetadataBytes: int64(len(preview))})
+	t, err := im.c.Reserve(ctx, im.id, UploadRequest{SessionID: im.session, PathID: p.pid, BaseVersion: p.base, SealedSize: SealedSize(e.Size), MetadataBytes: metadataBytes})
 	if err != nil {
 		return err
 	}
@@ -660,7 +660,7 @@ func (im *importer) rewrite(ctx context.Context, p *importPending) error {
 		}
 		return err
 	}
-	sealed, err := SealMetadata(im.key, im.id, p.pid, FileMetadata{Path: e.Path, BlobID: t.BlobID, Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: hash})
+	sealed, err := im.crypto.sealMetadata(p.pid, FileMetadata{Path: e.Path, BlobID: t.BlobID, Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: hash})
 	if err != nil {
 		return err
 	}

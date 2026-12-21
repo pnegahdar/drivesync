@@ -113,6 +113,8 @@ func AllowLocalBlobURLs() {
 func newBlobHTTP(allowLocal bool) *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = nil
+	t.MaxIdleConnsPerHost = 64
+	t.MaxIdleConns = 256
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
 		host, _, e := net.SplitHostPort(address)
 		if e != nil {
@@ -253,18 +255,28 @@ func (r *Replica) openDownload(ctx context.Context, row Row) (io.ReadCloser, err
 	u := r.urls[row.BlobID]
 	r.urlMu.Unlock()
 	if u.url != "" && time.Since(u.issued) < downloadURLTTL/2 {
-		if req, ok := blobRequest(ctx, u.url, allowLocalBlobURLs); ok {
-			resp, e := blobHTTP.Do(req)
-			if e == nil {
-				if resp.StatusCode == http.StatusOK {
-					return directBody{resp.Body}, nil
-				}
-				resp.Body.Close()
-			}
+		if stream := openBlobURL(ctx, u.url); stream != nil {
+			return stream, nil
 		}
 	}
 	return r.client.Download(ctx, r.folder, row.BlobID)
 }
+func openBlobURL(ctx context.Context, url string) io.ReadCloser {
+	req, ok := blobRequest(ctx, url, allowLocalBlobURLs)
+	if !ok {
+		return nil
+	}
+	resp, err := blobHTTP.Do(req)
+	if err != nil {
+		return nil
+	}
+	if resp.StatusCode == http.StatusOK {
+		return directBody{resp.Body}
+	}
+	resp.Body.Close()
+	return nil
+}
+
 func (r *Replica) stage(ctx context.Context, row Row) stagedDownload {
 	releases := r.reserveStaging([]Row{row})
 	if releases == nil {
@@ -395,7 +407,7 @@ func (r *Replica) needsDownload(row Row, m FileMetadata) bool {
 		return false
 	}
 	local := r.localPath(m.Path, row.PathID)
-	if r.ignore(m.Path, false, r.patterns()) || r.ignore(local, false, r.patterns()) {
+	if r.patterns().ignore(m.Path, false) || r.patterns().ignore(local, false) {
 		return false
 	}
 	var info os.FileInfo

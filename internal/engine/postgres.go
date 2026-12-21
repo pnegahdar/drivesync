@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"sort"
 	"sync"
 	"time"
 
@@ -383,21 +382,13 @@ func (s *PostgresMetaStore) transactionOnce(ctx context.Context, fn func(*Metada
 		return err
 	}
 	if !scope.ReadOnly {
-		if err = s.lockScope(ctx, btx, scope); err != nil {
-			return err
-		}
-	}
-	if !scope.ReadOnly && scope.Folder != "" && scope.Principal.valid() {
-		role, err := sqlRole(ctx, btx, scope.Principal, scope.Folder, scope.Write)
+		role, err := s.lockScope(ctx, btx, scope)
 		if err != nil {
 			return err
 		}
-		if scope.Owner && role != Owner {
+		if scope.Folder != "" && scope.Principal.valid() &&
+			(role != Owner && role != Writer && role != Reader || scope.Write && role == Reader || scope.Owner && role != Owner) {
 			return ErrDenied
-		}
-	} else if scope.Folder != "" && scope.Principal.valid() {
-		if _, err = sqlRole(ctx, btx, scope.Principal, scope.Folder, false); err != nil {
-			return err
 		}
 	}
 	changed, err := persistScoped(ctx, btx, fn, true)
@@ -420,49 +411,40 @@ func (s *PostgresMetaStore) advisory(ctx context.Context, tx sqlTx, class int32,
 	return err
 }
 
-// lockScope takes each folder lock, then each owner lock. Folder ids and owner
-// keys are sorted so two transactions cannot deadlock. The owner id is the one
-// read between those locks: every other read happens after both are held.
-// Create, which has no folder yet, locks only the caller's counter.
-func (s *PostgresMetaStore) lockScope(ctx context.Context, tx sqlTx, scope Scope) error {
-	folders := []string{}
-	if scope.Folder != "" {
-		folders = append(folders, scope.Folder)
-	}
-	sort.Strings(folders)
-	for _, id := range folders {
-		if err := s.advisory(ctx, tx, lockFolder, id); err != nil {
-			return err
+// lockScope takes the folder lock before reading its immutable owner and
+// taking the owner lock. Creation locks only the caller's account.
+func (s *PostgresMetaStore) lockScope(ctx context.Context, tx sqlTx, scope Scope) (Role, error) {
+	if scope.Folder == "" {
+		if scope.Principal.valid() {
+			return "", s.advisory(ctx, tx, lockOwner, principalKey(scope.Principal))
 		}
+		return "", nil
 	}
-	owners := map[string]struct{}{}
-	for _, id := range folders {
-		var owner string
-		err := tx.QueryRowContext(ctx, "SELECT owner FROM "+s.tbl("folders")+" WHERE id=$1", id).Scan(&owner)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if owner != "" {
-			owners[owner] = struct{}{}
-		}
+	if err := s.advisory(ctx, tx, lockFolder, scope.Folder); err != nil {
+		return "", err
 	}
-	if len(owners) == 0 && scope.Principal.valid() {
-		owners[principalKey(scope.Principal)] = struct{}{}
+	query := "SELECT f.owner"
+	from := " FROM folders f CROSS JOIN LATERAL pg_advisory_xact_lock(2, hashtext($2 || f.owner))"
+	args := []any{scope.Folder, advisoryIdentity(s.schema, "")}
+	var owner string
+	var roleData []byte
+	dest := []any{&owner}
+	if scope.Principal.valid() {
+		query += ", g.data"
+		from += " LEFT JOIN grants g ON g.folder=f.id AND g.principal=$3"
+		args = append(args, principalKey(scope.Principal))
+		dest = append(dest, &roleData)
 	}
-	keys := make([]string, 0, len(owners))
-	for key := range owners {
-		keys = append(keys, key)
+	err := tx.QueryRowContext(ctx, query+from+" WHERE f.id=$1", args...).Scan(dest...)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
 	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		if err := s.advisory(ctx, tx, lockOwner, key); err != nil {
-			return err
-		}
+	if err != nil || len(roleData) == 0 {
+		return "", err
 	}
-	return nil
+	var role Role
+	err = json.Unmarshal(roleData, &role)
+	return role, err
 }
 
 // tryMaintenance claims a lease row for one GC or compaction pass and renews
@@ -630,71 +612,127 @@ func (s *PostgresMetaStore) updateUploadTicket(ctx context.Context, p Principal,
 	if err != nil {
 		return err
 	}
+	before := ticket
 	if err = update(&ticket); err != nil {
 		return err
+	}
+	if ticket == before {
+		return tx.Commit()
 	}
 	data, err := json.Marshal(ticket)
 	if err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, "UPDATE tickets SET data=$1,path=$2 WHERE id=$3 AND folder=$4", data, ticket.PathID, tid, id); err != nil {
+	if _, err = tx.ExecContext(ctx, "UPDATE "+s.tbl("tickets")+" SET data=$1,path=$2 WHERE id=$3 AND folder=$4", data, ticket.PathID, tid, id); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (s *PostgresMetaStore) liveBlob(ctx context.Context, folder, blob string) (bool, error) {
-	tx, err := s.readTx(ctx)
-	if err != nil {
-		return false, err
+// readCommitTickets reads the grant, folder epoch and selected tickets in
+// one snapshot. Commit still rechecks all of them under the write locks.
+func (s *PostgresMetaStore) readCommitTickets(ctx context.Context, p Principal, id string, ids []string, fn func(*Metadata) error) error {
+	if !p.valid() || !validID(id) {
+		return ErrDenied
 	}
-	defer tx.Rollback()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var folderData, roleData, ticketsData []byte
+	err := s.db.QueryRowContext(ctx, `
+SELECT f.data, g.data, (
+	SELECT jsonb_agg(convert_from(t.data,'UTF8')::jsonb)
+	FROM `+s.tbl("tickets")+` t WHERE t.folder=f.id AND t.id=ANY($3)
+)
+FROM `+s.tbl("folders")+` f JOIN `+s.tbl("grants")+` g ON g.folder=f.id
+WHERE f.id=$1 AND g.principal=$2 AND f.live<>0`, id, principalKey(p), ids).Scan(&folderData, &roleData, &ticketsData)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrDenied
+	}
+	if err != nil {
+		return err
+	}
+	var f FolderRecord
+	var role Role
+	var tickets []Ticket
+	if err := json.Unmarshal(folderData, &f); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(roleData, &role); err != nil {
+		return err
+	}
+	if len(ticketsData) != 0 {
+		if err := json.Unmarshal(ticketsData, &tickets); err != nil {
+			return err
+		}
+	}
+	f.Grants = map[string]Role{principalKey(p): role}
+	m := newMetadata()
+	m.Folders[id] = f
+	for _, t := range tickets {
+		m.Tickets[t.ID] = t
+	}
+	return fn(m)
+}
+
+func (s *PostgresMetaStore) liveBlob(ctx context.Context, folder, blob string) (bool, error) {
 	var one int
-	err = tx.QueryRowContext(ctx, `SELECT 1 FROM `+s.tbl("files")+` WHERE folder=$1 AND `+s.fn("ds_file_blob")+`(data)=$2 AND NOT `+s.fn("ds_file_deleted")+`(data) LIMIT 1`, folder, blob).Scan(&one)
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM `+s.tbl("files")+` WHERE folder=$1 AND `+s.fn("ds_file_blob")+`(data)=$2 AND NOT `+s.fn("ds_file_deleted")+`(data) LIMIT 1`, folder, blob).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	return err == nil, err
 }
 
-func (s *PostgresMetaStore) readFolder(ctx context.Context, db sqlRowQuerier, p Principal, id string) (FolderRecord, error) {
+func (s *PostgresMetaStore) readFolder(ctx context.Context, db sqlRowQuerier, p Principal, id string) (FolderRecord, Role, error) {
 	if !p.valid() {
-		return FolderRecord{}, ErrDenied
+		return FolderRecord{}, "", ErrDenied
 	}
 	var folderJSON, roleJSON []byte
 	err := db.QueryRowContext(ctx, `SELECT f.data, g.data FROM `+s.tbl("grants")+` g JOIN `+s.tbl("folders")+` f ON f.id=g.folder WHERE g.folder=$1 AND g.principal=$2`, id, principalKey(p)).Scan(&folderJSON, &roleJSON)
 	if errors.Is(err, sql.ErrNoRows) {
-		return FolderRecord{}, ErrDenied
+		return FolderRecord{}, "", ErrDenied
 	}
 	if err != nil {
-		return FolderRecord{}, err
+		return FolderRecord{}, "", err
 	}
 	var role Role
 	var folder FolderRecord
 	if err = json.Unmarshal(roleJSON, &role); err != nil {
-		return FolderRecord{}, err
+		return FolderRecord{}, "", err
 	}
 	if err = json.Unmarshal(folderJSON, &folder); err != nil {
-		return FolderRecord{}, err
+		return FolderRecord{}, "", err
 	}
 	if folder.Deleted || (role != Owner && role != Writer && role != Reader) {
-		return FolderRecord{}, ErrDenied
+		return FolderRecord{}, "", ErrDenied
 	}
-	return folder, nil
+	return folder, role, nil
+}
+
+func (s *PostgresMetaStore) getFolder(ctx context.Context, p Principal, id string) (Folder, error) {
+	if !validID(id) {
+		return Folder{}, ErrDenied
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	f, role, err := s.readFolder(ctx, s.db, p, id)
+	if err != nil {
+		return Folder{}, err
+	}
+	return postgresFolder(p, f, role), nil
 }
 
 func (s *PostgresMetaStore) folderVersion(ctx context.Context, p Principal, id string) (uint64, error) {
-	folder, err := s.readFolder(ctx, s.db, p, id)
+	folder, _, err := s.readFolder(ctx, s.db, p, id)
 	return folder.Folder.Version, err
 }
 
 func (s *PostgresMetaStore) liveBlobs(ctx context.Context, p Principal, id string, blobs []string) error {
-	tx, err := s.readTx(ctx)
-	if err != nil {
-		return err
+	if !p.valid() {
+		return ErrDenied
 	}
-	defer tx.Rollback()
-	if _, err = s.readFolder(ctx, tx, p, id); err != nil {
+	if len(blobs) == 0 {
+		_, _, err := s.readFolder(ctx, s.db, p, id)
 		return err
 	}
 	missing := make(map[string]bool, len(blobs))
@@ -704,11 +742,12 @@ func (s *PostgresMetaStore) liveBlobs(ctx context.Context, p Principal, id strin
 		}
 		missing[blob] = true
 	}
-	if len(missing) == 0 {
-		return nil
-	}
-	blob := s.fn("ds_file_blob") + "(data)"
-	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT `+blob+` FROM `+s.tbl("files")+` WHERE folder=$1 AND `+blob+`=ANY($2) AND NOT `+s.fn("ds_file_deleted")+`(data)`, id, blobs)
+	blob := s.fn("ds_file_blob") + "(files.data)"
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT `+blob+` FROM `+s.tbl("files")+` files
+JOIN `+s.tbl("folders")+` f ON f.id=files.folder
+JOIN `+s.tbl("grants")+` g ON g.folder=files.folder AND g.principal=$3
+WHERE files.folder=$1 AND `+blob+`=ANY($2) AND NOT `+s.fn("ds_file_deleted")+`(files.data)
+AND f.live<>0 AND g.data IN ('"owner"', '"writer"', '"reader"')`, id, blobs, principalKey(p))
 	if err != nil {
 		return err
 	}
@@ -735,7 +774,7 @@ func (s *PostgresMetaStore) changesPage(ctx context.Context, p Principal, id str
 		return Delta{}, err
 	}
 	defer tx.Rollback()
-	folder, err := s.readFolder(ctx, tx, p, id)
+	folder, _, err := s.readFolder(ctx, tx, p, id)
 	if err != nil {
 		return Delta{}, err
 	}
@@ -758,9 +797,8 @@ func (s *PostgresMetaStore) changesPage(ctx context.Context, p Principal, id str
 	if !mode.full && mode.path == "" && after >= until {
 		return Delta{Version: until, Horizon: mode.horizon}, nil
 	}
-	ver := s.fn("ds_file_version")
-	query := `SELECT data FROM ` + s.tbl("files") + ` WHERE folder=$1 AND ` + ver + `(data)>$2 AND ` + ver + `(data)<=$3 AND (` + ver + `(data)>$4 OR (` + ver + `(data)=$5 AND path>$6)) ORDER BY ` + ver + `(data), path LIMIT 513`
-	args := []any{id, after, until, mode.version, mode.version, mode.path}
+	query := s.incrementalChangesSQL()
+	args := []any{id, after, until, mode.version, mode.path}
 	if mode.full {
 		query = `SELECT data FROM ` + s.tbl("files") + ` WHERE folder=$1 AND path>$2 ORDER BY path LIMIT 513`
 		args = []any{id, mode.path}
@@ -794,6 +832,11 @@ func (s *PostgresMetaStore) changesPage(ctx context.Context, p Principal, id str
 		s.changesRowsRead()
 	}
 	return out, nil
+}
+
+func (s *PostgresMetaStore) incrementalChangesSQL() string {
+	ver := s.fn("ds_file_version") + "(data)"
+	return `SELECT data FROM ` + s.tbl("files") + ` WHERE folder=$1 AND ` + ver + `>$2 AND ` + ver + `<=$3 AND (` + ver + `, path)>($4,$5) ORDER BY ` + ver + `, path LIMIT 513`
 }
 
 func (s *PostgresMetaStore) listFolders(ctx context.Context, p Principal) ([]Folder, error) {
@@ -839,16 +882,23 @@ ORDER BY f.id`, principalKey(p))
 		if role != Owner && role != Writer && role != Reader {
 			continue
 		}
-		v := f.Folder
-		u := f.FileUsage
-		extra := f.TransferUsage
-		u.Bytes = sat(u.Bytes, extra.Bytes)
-		u.Reserved, u.ReservedFiles, u.ReservedRows, u.GarbageRows = extra.Reserved, extra.ReservedFiles, extra.ReservedRows, extra.GarbageRows
-		v.Usage = u
-		v.Role = role
-		out = append(out, v)
+		out = append(out, postgresFolder(p, f, role))
 	}
 	return out, rows.Err()
+}
+
+func postgresFolder(p Principal, f FolderRecord, role Role) Folder {
+	v := f.Folder
+	u := f.FileUsage
+	extra := f.TransferUsage
+	u.Bytes = sat(u.Bytes, extra.Bytes)
+	u.Reserved, u.ReservedFiles, u.ReservedRows, u.GarbageRows = extra.Reserved, extra.ReservedFiles, extra.ReservedRows, extra.GarbageRows
+	v.Usage = u
+	v.Role = role
+	if p == v.Owner {
+		v.Role = Owner
+	}
+	return v
 }
 
 func (s *PostgresMetaStore) readTx(ctx context.Context) (*sql.Tx, error) {
@@ -862,4 +912,108 @@ func (s *PostgresMetaStore) readTx(ctx context.Context) (*sql.Tx, error) {
 		return nil, err
 	}
 	return tx, nil
+}
+
+// deleteGarbageBatch settles blobs the provider already confirmed absent.
+// The folder lock prevents a concurrent transfer or allocation change while
+// checking publications and updating charges. Allocated folders keep their
+// fixed owner charge, so settlement needs no account lock there.
+func (s *PostgresMetaStore) deleteGarbageBatch(ctx context.Context, folder string, ids []string, live func(string) bool) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = s.setLocalLimits(ctx, tx); err != nil {
+		return err
+	}
+	if err = s.advisory(ctx, tx, lockFolder, folder); err != nil {
+		return err
+	}
+	kept := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if live == nil || !live(id) {
+			kept = append(kept, id)
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+
+	var folderData []byte
+	var key string
+	var locked sql.NullString
+	err = tx.QueryRowContext(ctx, `
+SELECT data, owner, CASE WHEN NOT COALESCE((convert_from(data,'UTF8')::jsonb->>'Allocated')::boolean, false)
+	THEN pg_advisory_xact_lock(2, hashtext($2 || owner))::text END
+FROM folders WHERE id=$1`, folder, advisoryIdentity(s.schema, "")).Scan(&folderData, &key, &locked)
+	if err != nil {
+		return err
+	}
+	var f FolderRecord
+	if err = json.Unmarshal(folderData, &f); err != nil {
+		return err
+	}
+	var removedBytes, removedRows int64
+	for start := 0; start < len(kept); start += 256 {
+		rows, err := tx.QueryContext(ctx, "DELETE FROM garbage WHERE folder=$1 AND id=ANY($2) RETURNING size", folder, kept[start:min(start+256, len(kept))])
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var size int64
+			if err = rows.Scan(&size); err != nil {
+				rows.Close()
+				return err
+			}
+			removedBytes = sat(removedBytes, size)
+			removedRows++
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+	}
+	if removedRows == 0 {
+		return tx.Commit()
+	}
+	f.TransferUsage.Bytes = max(0, f.TransferUsage.Bytes-removedBytes)
+	f.TransferUsage.GarbageRows = max(0, f.TransferUsage.GarbageRows-removedRows)
+	body, err := json.Marshal(f)
+	if err != nil {
+		return err
+	}
+	update := "UPDATE folders SET data=$2 WHERE id=$1"
+	args := []any{folder, body}
+	if !f.Allocated {
+		// A new statement sees the latest account after acquiring its lock.
+		var acctData []byte
+		var acct Account
+		err = tx.QueryRowContext(ctx, "SELECT data FROM accounts WHERE id=$1", key).Scan(&acctData)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if len(acctData) > 0 {
+			if err := json.Unmarshal(acctData, &acct); err != nil {
+				return err
+			}
+		}
+		acct.Bytes = max(0, acct.Bytes-removedBytes)
+		acct.Rows = max(0, acct.Rows-removedRows)
+		account, err := json.Marshal(acct)
+		if err != nil {
+			return err
+		}
+		update = "WITH settled AS (" + update + " RETURNING id) " +
+			"INSERT INTO accounts(id,data) SELECT $3,$4 FROM settled ON CONFLICT(id) DO UPDATE SET data=excluded.data"
+		args = append(args, key, account)
+	}
+	if _, err = tx.ExecContext(ctx, update, args...); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

@@ -329,7 +329,7 @@ func TestCanonicalIgnoreAndCollisions(t *testing.T) {
 	c := s.Client(owner)
 	f, k := folderFor(t, c, Limits{})
 	r := replicaFor(t, c, f, k, "unicode", true)
-	if !r.ignore("CAFE\u0301/hooks/run", false, []string{"caf\u00e9/"}) {
+	if !compileIgnoreRules([]string{"caf\u00e9/"}, r.opts.GuideName).ignore("CAFE\u0301/hooks/run", false) {
 		t.Fatal("canonical/case ignore bypass")
 	}
 	for _, pair := range [][2]string{{"e\u0301", "\u00e9"}, {"\u1100\u1161\u11a8", "\uac01"}, {"A\u030a", "\u00c5"}} {

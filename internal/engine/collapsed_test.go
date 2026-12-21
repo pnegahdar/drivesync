@@ -419,11 +419,84 @@ func TestRemoteOnlyDirectoryAdoptionNeedsParentBarrier(t *testing.T) {
 	barrier := syncDirectoryFile
 	defer func() { syncDirectoryFile = barrier }()
 	syncDirectoryFile = func(*os.File) error { return errors.New("directory barrier failed") }
-	if e := r.prepareRemoteOnly(syncCtx); e == nil || !r.index["one"].RemoteOnly {
+	if e := r.prepareRemoteOnly(syncCtx, nil); e == nil || !r.index["one"].RemoteOnly {
 		t.Fatal("adopted before directory durability", e, r.index["one"])
 	}
 	syncDirectoryFile = barrier
-	if e := r.prepareRemoteOnly(syncCtx); e != nil || r.index["one"].RemoteOnly {
+	if e := r.prepareRemoteOnly(syncCtx, nil); e != nil || r.index["one"].RemoteOnly {
 		t.Fatal(e, r.index["one"])
+	}
+}
+
+func TestScopedRemoteOnlyPreservesWritesWithStoredSpelling(t *testing.T) {
+	for _, renamed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("renamed=%v", renamed), func(t *testing.T) {
+			s, _ := testServer(t)
+			c := s.Client(owner)
+			f, key := folderFor(t, c, Limits{})
+			w := replicaFor(t, c, f, key, "writer", true)
+			const dir = "Crowded/UPPER"
+			const file = dir + "/FILE"
+			writeLocal(t, w, file, "remote")
+			writeLocal(t, w, "Crowded/other", "remote sibling")
+			if err := w.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			r := collapsedReplica(t, c, f, key, 20, 1)
+			if err := r.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			prior := r.index[file]
+			if !prior.RemoteOnly || !r.index[dir].RemoteOnly {
+				t.Fatal("fixture did not collapse the remote directory", r.index[dir], prior)
+			}
+			r.local.watching = true
+			if renamed {
+				writeLocal(t, r, "Crowded/upper/FILE", "local edit")
+			}
+			if _, err := r.ScanLocal(); err != nil {
+				t.Fatal(err)
+			}
+			if _, listed := r.lastScanned.dirs[dir]; listed {
+				t.Fatalf("the scan already recorded %q", dir)
+			}
+			if renamed {
+				// Use an intermediate spelling so the rename also changes the
+				// directory entry on a case-insensitive volume.
+				if err := r.root.Rename("Crowded/upper", "Crowded/staging"); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.root.Rename("Crowded/staging", dir); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeLocal(t, r, file, "local edit")
+			}
+			dirty := map[string]bool{foldPath(dir): true}
+			scope := r.localScanScope(dirty, r.patterns())
+			if scope == nil {
+				t.Fatal("fixture needs a scoped scan")
+			}
+			if err := r.prepareRemoteOnly(t.Context(), scope); err != nil {
+				t.Fatal(err)
+			}
+			conflicts := r.Status().Conflicts
+			if len(conflicts) != 1 || !strings.HasPrefix(conflicts[0], dir+"/FILE (conflict from ") {
+				t.Fatalf("conflict path did not keep the stored spelling: %v", conflicts)
+			}
+			data, err := r.root.ReadFile(conflicts[0])
+			if err != nil || string(data) != "local edit" {
+				t.Fatalf("conflict content %q: %v", data, err)
+			}
+			if r.index[file].Version != prior.Version {
+				t.Fatal("local write replaced the remote version")
+			}
+			assertPlaceholder(t, r, file)
+
+			r.lastScanned.remapped = true
+			if r.localScanScope(dirty, r.patterns()) != nil {
+				t.Fatal("a remapped memo must use a full walk")
+			}
+		})
 	}
 }

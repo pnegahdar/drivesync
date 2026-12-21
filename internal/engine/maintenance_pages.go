@@ -210,7 +210,7 @@ func (s *PostgresMetaStore) garbagePage(ctx context.Context, after, until string
 // A batch of 256 held SQLite's one writer past its ceiling on a slow runner.
 // At 64, a drain spends its time starting transactions.
 func (s *SQLiteMetaStore) garbageBatch() int   { return 128 }
-func (s *PostgresMetaStore) garbageBatch() int { return 64 }
+func (s *PostgresMetaStore) garbageBatch() int { return 256 }
 
 func (s *SQLiteMetaStore) unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]Garbage, error) {
 	return s.pages().unreferencedGarbage(ctx, folder, keys)

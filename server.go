@@ -13,6 +13,7 @@ import (
 // Zero TTLs select defaults: five-minute reservations and 30-day tombstones.
 // A negative TombstoneTTL disables compaction. GCInterval defaults to one second.
 type ServerOptions struct {
+	// Quotas is called inside metadata transactions and must not use the metadata pool.
 	Quotas                                   QuotaPolicy
 	ReservationTTL, TombstoneTTL, GCInterval time.Duration
 	Clock                                    func() time.Time

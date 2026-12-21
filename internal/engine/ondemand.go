@@ -135,7 +135,7 @@ func (r *Replica) Fetch(ctx context.Context, patterns ...string) (FetchResult, e
 		r.syncMu.Unlock()
 		return result, e
 	}
-	if e = r.prepareRemoteOnly(ctx); e != nil {
+	if e = r.prepareRemoteOnly(ctx, nil); e != nil {
 		r.syncMu.Unlock()
 		return result, e
 	}
@@ -163,7 +163,7 @@ func (r *Replica) Fetch(ctx context.Context, patterns ...string) (FetchResult, e
 		}
 		if i.Directory {
 			if i.RemoteOnly {
-				if r.ignore(i.Local, true, r.patterns()) {
+				if r.patterns().ignore(i.Local, true) {
 					result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: "path is ignored"})
 					continue
 				}
@@ -177,7 +177,7 @@ func (r *Replica) Fetch(ctx context.Context, patterns ...string) (FetchResult, e
 			result.Present++
 			continue
 		}
-		if r.ignore(i.Local, false, r.patterns()) {
+		if r.patterns().ignore(i.Local, false) {
 			result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: "path is ignored"})
 			continue
 		}
@@ -286,7 +286,7 @@ func (r *Replica) Fetch(ctx context.Context, patterns ...string) (FetchResult, e
 func (r *Replica) quarantinedStatus() []QuarantinedRow {
 	out := make([]QuarantinedRow, 0, len(r.quarantine))
 	for _, row := range r.quarantine {
-		m, _ := OpenMetadata(r.key, r.folder, row)
+		m, _ := r.crypto.openMetadata(row)
 		if len(row.Metadata) == 0 {
 			m.Path = r.byID[indexHash(row.PathID)]
 		}

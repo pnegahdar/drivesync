@@ -173,8 +173,14 @@ func randomID() string {
 	}
 	return hex.EncodeToString(b[:])
 }
-func validID(s string) bool     { b, e := hex.DecodeString(s); return e == nil && len(b) == 16 }
-func validPathID(s string) bool { b, e := hex.DecodeString(s); return e == nil && len(b) == 32 }
+func validID(s string) bool     { return len(s) == 32 && isHex(s) }
+func validPathID(s string) bool { return len(s) == 64 && isHex(s) }
+
+func isHex(s string) bool {
+	var scratch [32]byte
+	_, err := hex.Decode(scratch[:], []byte(s))
+	return err == nil
+}
 func validLimits(l Limits) bool {
 	return l.MaxFileBytes >= 0 && l.MaxTotalBytes >= 0 && l.MaxFiles >= 0 && l.MaxRows >= 0
 }

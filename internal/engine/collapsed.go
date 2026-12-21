@@ -28,7 +28,7 @@ func (r *Replica) planPlaceholders(metadata map[string]FileMetadata) {
 		}
 	}
 	for _, m := range metadata {
-		if !r.ignore(m.Path, m.Directory, r.patterns()) {
+		if !r.patterns().ignore(m.Path, m.Directory) {
 			entries[m.Path] = m.Directory
 		}
 	}
@@ -164,7 +164,7 @@ func (r *Replica) saveRemoteOnly(row Row, m FileMetadata) error {
 	if _, e := NormalizePath(local); e != nil {
 		return e
 	}
-	if r.ignore(m.Path, m.Directory, r.patterns()) || r.ignore(local, m.Directory, r.patterns()) {
+	if r.patterns().ignore(m.Path, m.Directory) || r.patterns().ignore(local, m.Directory) {
 		r.ignoredRows[row.PathID] = row
 		return nil
 	}
@@ -199,11 +199,21 @@ func (r *Replica) remoteOnlyAnchor(i IndexEntry) string {
 	return "."
 }
 
-func (r *Replica) includeRemoteOnly(local map[string]LocalFile) {
+func (r *Replica) includeRemoteOnly(local map[string]LocalFile, changes scanChanges) {
+	if len(r.remoteOnlyPaths) == 0 {
+		return
+	}
 	present := map[string]bool{".": true}
 	checked := map[string]bool{".": true}
-	for p := range r.remoteOnlyPaths {
+	paths := r.remoteOnlyPaths
+	if changes.paths != nil {
+		paths = changes.paths
+	}
+	for p := range paths {
 		i := r.index[p]
+		if !i.RemoteOnly || i.Deleted {
+			continue
+		}
 		anchor := r.remoteOnlyAnchor(i)
 		if !checked[anchor] {
 			info, e := r.root.Lstat(anchor)
@@ -230,14 +240,15 @@ func (r *Replica) remoteOnlyContainerPresent(i IndexEntry, cached map[string]boo
 
 // Preserve an unseen local write before scans can use the remote version as its
 // base. This is also used on a mode switch, before all remote-only files hydrate.
-func (r *Replica) prepareRemoteOnly(ctx context.Context) error {
+func (r *Replica) prepareRemoteOnly(ctx context.Context, scope *scanScope) error {
 	if len(r.remoteOnlyPaths) == 0 {
 		return nil
 	}
 	// A walk visits only materialized paths, avoiding one Lstat per remote row.
 	var first error
-	var walk func(string) error
-	walk = func(parent string) error {
+	patterns := r.patterns()
+	var walk func(string, bool) error
+	walk = func(parent string, recursive bool) error {
 		if e := ctx.Err(); e != nil {
 			return e
 		}
@@ -248,18 +259,31 @@ func (r *Replica) prepareRemoteOnly(ctx context.Context) error {
 		if e != nil {
 			return e
 		}
+		if r.remoteOnlyListed != nil {
+			r.remoteOnlyListed(parent)
+		}
 		list, e := f.ReadDir(-1)
 		f.Close()
 		if e != nil {
 			return e
 		}
+		inspect := recursive
+		if !recursive {
+			_, inspect = scope.dirty[foldPath(parent)]
+		}
 		for _, d := range list {
 			local := path.Join(parent, d.Name())
-			if r.ignore(local, d.IsDir(), r.patterns()) {
+			named, deep, descend := false, recursive, d.IsDir()
+			if !recursive {
+				folded := foldPath(local)
+				deep, named = scope.dirty[folded]
+				descend = descend && (named || scope.ancestors[folded])
+			}
+			if !(inspect || named || descend) || patterns.ignore(local, d.IsDir()) {
 				continue
 			}
 			p := r.remotePath(local)
-			if i, ok := r.index[p]; ok && i.RemoteOnly && !i.Deleted {
+			if i, ok := r.index[p]; (inspect || named) && ok && i.RemoteOnly && !i.Deleted {
 				if d.Type()&os.ModeSymlink != 0 {
 					r.blockLocal(local)
 					continue
@@ -297,15 +321,17 @@ func (r *Replica) prepareRemoteOnly(ctx context.Context) error {
 					continue
 				}
 			}
-			if d.IsDir() {
-				if e = walk(local); e != nil && first == nil {
+			if descend {
+				if e = walk(local, deep); e != nil && first == nil {
 					first = e
 				}
 			}
 		}
 		return nil
 	}
-	if e := walk("."); e != nil {
+	// Folded paths select branches. Only directory entries supply the
+	// spelling passed to the filesystem, even after a case-only rename.
+	if e := walk(".", scope == nil || scope.dirty["."]); e != nil {
 		return e
 	}
 	return first
@@ -396,7 +422,7 @@ func (r *Replica) prepareCollapsedMoves(local map[string]LocalFile) {
 			}
 			next := p + strings.TrimPrefix(child, old.Path)
 			nextLocal := v.Local + strings.TrimPrefix(i.Local, old.Local)
-			if r.ignore(nextLocal, i.Directory, r.patterns()) {
+			if r.patterns().ignore(nextLocal, i.Directory) {
 				r.blockLocal(old.Local)
 				continue
 			}

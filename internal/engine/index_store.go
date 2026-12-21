@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"math"
 	"path"
-	"sort"
 	"strings"
 )
 
@@ -183,7 +182,7 @@ func parseBlob(s string) (b [16]byte, e error) { return b, parseHex(s, b[:]) }
 // old table is dropped only in the transaction that commits its conversion.
 // A database from a newer release is refused rather than misread.
 func initializeIndex(db *sql.DB) error {
-	for _, q := range []string{"PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL"} {
+	for _, q := range []string{"PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL", "PRAGMA cache_size=-16384", "PRAGMA wal_autocheckpoint=10000"} {
 		if _, e := db.Exec(q); e != nil {
 			return e
 		}
@@ -513,36 +512,39 @@ func (w *indexWriter) delete(p string) error {
 // directories, deepest first, then continues with its parent. Without
 // deletes it does nothing.
 func (w *indexWriter) close() error {
-	pending := make([]string, 0, len(w.emptied))
+	var pending [][]string
 	for p := range w.emptied {
-		pending = append(pending, p)
+		depth := strings.Count(p, "/")
+		if depth >= len(pending) {
+			pending = append(pending, make([][]string, depth+1-len(pending))...)
+		}
+		pending[depth] = append(pending[depth], p)
 	}
-	for len(pending) > 0 {
-		sort.Slice(pending, func(a, b int) bool { return strings.Count(pending[a], "/") > strings.Count(pending[b], "/") })
-		p := pending[0]
-		pending = pending[1:]
-		id, ok, e := w.dir(p, false)
-		if e != nil {
-			return e
-		}
-		if !ok {
-			continue
-		}
-		prune, e := w.statement(&w.prune, "DELETE FROM dirs WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM entries WHERE dir=?1) AND NOT EXISTS(SELECT 1 FROM dirs WHERE parent=?1)")
-		if e != nil {
-			return e
-		}
-		result, e := prune.ExecContext(w.ctx, id)
-		if e != nil {
-			return e
-		}
-		if n, _ := result.RowsAffected(); n == 0 {
-			continue
-		}
-		delete(w.ids, p)
-		if parent := path.Dir(p); parent != "." && !w.emptied[parent] {
-			w.emptied[parent] = true
-			pending = append(pending, parent)
+	for depth := len(pending) - 1; depth >= 0; depth-- {
+		for _, p := range pending[depth] {
+			id, ok, e := w.dir(p, false)
+			if e != nil {
+				return e
+			}
+			if !ok {
+				continue
+			}
+			prune, e := w.statement(&w.prune, "DELETE FROM dirs WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM entries WHERE dir=?1) AND NOT EXISTS(SELECT 1 FROM dirs WHERE parent=?1)")
+			if e != nil {
+				return e
+			}
+			result, e := prune.ExecContext(w.ctx, id)
+			if e != nil {
+				return e
+			}
+			if n, _ := result.RowsAffected(); n == 0 {
+				continue
+			}
+			delete(w.ids, p)
+			if parent := path.Dir(p); parent != "." && !w.emptied[parent] {
+				w.emptied[parent] = true
+				pending[depth-1] = append(pending[depth-1], parent)
+			}
 		}
 	}
 	w.emptied = map[string]bool{}

@@ -112,7 +112,7 @@ func (r *Replica) waitingErrors() []string {
 			if p, ok := r.byID[indexHash(pid)]; ok {
 				what = "delete of " + p
 			}
-		} else if m, e := OpenMetadata(r.key, r.folder, row); e == nil {
+		} else if m, e := r.crypto.openMetadata(row); e == nil {
 			what = "change to " + m.Path
 		}
 		when := "on the next pass"
