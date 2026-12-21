@@ -16,6 +16,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -269,6 +270,24 @@ func (b *chunkBinding) next(index uint64, final byte) ([]byte, []byte) {
 	return b.nonce[:], append(aad, b.header...)
 }
 
+const sealedFrameSize = 5 + ChunkSize + 16
+
+var framePool = sync.Pool{
+	New: func() any {
+		return new([sealedFrameSize]byte)
+	},
+}
+
+func getFrame() *[sealedFrameSize]byte {
+	return framePool.Get().(*[sealedFrameSize]byte)
+}
+
+func putFrame(b *[sealedFrameSize]byte) {
+	if b != nil {
+		framePool.Put(b)
+	}
+}
+
 func SealContent(w io.Writer, r io.Reader, k FolderKey, folder, blob, pid string) error {
 	if !validID(folder) || !validID(blob) || !validPathID(pid) {
 		return ErrInvalid
@@ -287,7 +306,9 @@ func sealContent(w io.Writer, r io.Reader, k FolderKey, folder, blob, pid string
 		return e
 	}
 	binding := newChunkBinding(folder, blob, pid, header)
-	frame := make([]byte, 5+ChunkSize+16)
+	frameBuf := getFrame()
+	defer putFrame(frameBuf)
+	frame := frameBuf[:]
 	var idx uint64
 	for {
 		n, e := io.ReadFull(r, frame[5:5+ChunkSize])
@@ -306,11 +327,154 @@ func sealContent(w io.Writer, r io.Reader, k FolderKey, folder, blob, pid string
 	}
 }
 
-func writeChunk(w io.Writer, a cipher.AEAD, binding *chunkBinding, frame []byte, idx uint64, final byte, n int) error {
+func sealFrame(a cipher.AEAD, binding *chunkBinding, frame []byte, idx uint64, final byte, n int) []byte {
 	nonce, aad := binding.next(idx, final)
 	binary.BigEndian.PutUint32(frame, uint32(n+a.Overhead()))
 	frame[4] = final
-	return writeAll(w, a.Seal(frame[:5], nonce, frame[5:5+n], aad))
+	return a.Seal(frame[:5], nonce, frame[5:5+n], aad)
+}
+
+func writeChunk(w io.Writer, a cipher.AEAD, binding *chunkBinding, frame []byte, idx uint64, final byte, n int) error {
+	return writeAll(w, sealFrame(a, binding, frame, idx, final, n))
+}
+
+type sealReader struct {
+	mu        sync.Mutex
+	src       io.Reader
+	a         cipher.AEAD
+	binding   chunkBinding
+	header    [20]byte
+	buf       *[sealedFrameSize]byte
+	pending   []byte
+	idx       uint64
+	needFinal bool
+	done      bool
+	closed    bool
+	err       error
+	srcErr    error
+}
+
+// NewSealReader streams sealed DSC\x01 content frames from src on demand.
+func NewSealReader(src io.Reader, k FolderKey, folder, blob, pid string) io.Reader {
+	return newSealReader(src, k, folder, blob, pid)
+}
+
+func newSealReader(src io.Reader, k FolderKey, folder, blob, pid string) *sealReader {
+	sr := &sealReader{src: src}
+	if src == nil || !validID(folder) || !validID(blob) || !validPathID(pid) {
+		sr.err = ErrInvalid
+		return sr
+	}
+	copy(sr.header[:4], []byte{'D', 'S', 'C', 1})
+	if _, e := rand.Read(sr.header[4:]); e != nil {
+		sr.err = e
+		return sr
+	}
+	sr.a = contentAEAD(k, folder, blob, pid, sr.header[:])
+	sr.binding = newChunkBinding(folder, blob, pid, sr.header[:])
+	sr.pending = sr.header[:]
+	return sr
+}
+
+func (r *sealReader) releaseLocked() {
+	if r.buf != nil {
+		putFrame(r.buf)
+		r.buf = nil
+	}
+}
+
+// finish stops further reads from touching src, returns the frame buffer to
+// the pool, and reports any non-EOF error returned by src.
+func (r *sealReader) finish() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
+	r.pending = nil
+	r.releaseLocked()
+	return r.srcErr
+}
+
+func (r *sealReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return 0, io.ErrClosedPipe
+	}
+	total := 0
+	if len(r.pending) > 0 {
+		n := copy(p, r.pending)
+		r.pending = r.pending[n:]
+		total += n
+		if len(r.pending) == 0 && r.done {
+			r.releaseLocked()
+		}
+		if total == len(p) {
+			return total, nil
+		}
+	}
+	if r.err != nil {
+		if total > 0 {
+			return total, nil
+		}
+		return 0, r.err
+	}
+	if r.done {
+		r.releaseLocked()
+		r.err = io.EOF
+		if total > 0 {
+			return total, nil
+		}
+		return 0, io.EOF
+	}
+	if r.buf == nil {
+		r.buf = getFrame()
+	}
+	if !r.needFinal {
+		n, e := io.ReadFull(r.src, r.buf[5:5+ChunkSize])
+		if e != nil && e != io.EOF && e != io.ErrUnexpectedEOF {
+			r.srcErr = e
+			r.err = e
+			r.releaseLocked()
+			if total > 0 {
+				return total, nil
+			}
+			return 0, e
+		}
+		if n > 0 {
+			sealed := sealFrame(r.a, &r.binding, r.buf[:], r.idx, 0, n)
+			r.idx++
+			if e != nil {
+				r.needFinal = true
+			}
+			copied := copy(p[total:], sealed)
+			total += copied
+			if copied < len(sealed) {
+				r.pending = sealed[copied:]
+				return total, nil
+			}
+			if !r.needFinal || total == len(p) {
+				return total, nil
+			}
+		} else {
+			r.needFinal = true
+		}
+	}
+	if r.needFinal {
+		r.needFinal = false
+		r.done = true
+		sealed := sealFrame(r.a, &r.binding, r.buf[:], r.idx, 1, 0)
+		copied := copy(p[total:], sealed)
+		total += copied
+		if copied < len(sealed) {
+			r.pending = sealed[copied:]
+			return total, nil
+		}
+		r.releaseLocked()
+	}
+	return total, nil
 }
 
 // OpenContent only promises integrity on successful return. Callers must stage output before publishing it.
@@ -327,7 +491,9 @@ func OpenContent(w io.Writer, r io.Reader, k FolderKey, folder, blob, pid string
 	}
 	a := contentAEAD(k, folder, blob, pid, header)
 	binding := newChunkBinding(folder, blob, pid, header)
-	buf := make([]byte, 5+ChunkSize+16)
+	frameBuf := getFrame()
+	defer putFrame(frameBuf)
+	buf := frameBuf[:]
 	frame := buf[:5]
 	var idx uint64
 	for {

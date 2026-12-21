@@ -20,7 +20,9 @@ type Server struct {
 	Now            func() time.Time
 	wakes          *notifications
 	creationKey    FolderKey
-	hookWorkers    chan struct{}
+	quotaHooks     hookPool
+	sizeHooks      hookPool
+	deleteHooks    hookPool
 	FolderAccess   func(context.Context, Principal, []string) (map[string]bool, error)
 	// MaintenanceError, when set, receives each failed maintenance pass.
 	MaintenanceError func(error)
@@ -40,7 +42,7 @@ type Server struct {
 }
 
 func NewServer(meta MetaStore, blobs BlobStore) *Server {
-	s := &Server{Meta: meta, Blobs: blobs, ReservationTTL: 5 * time.Minute, Now: time.Now, wakes: newNotifications(), waitDeadline: 25 * time.Second, phase: maintenancePhase, TombstoneTTL: 30 * 24 * time.Hour, writerID: randomID(), hookWorkers: make(chan struct{}, 64)}
+	s := &Server{Meta: meta, Blobs: blobs, ReservationTTL: 5 * time.Minute, Now: time.Now, wakes: newNotifications(), waitDeadline: 25 * time.Second, phase: maintenancePhase, TombstoneTTL: 30 * 24 * time.Hour, writerID: randomID(), quotaHooks: make(hookPool, quotaHookSlots), sizeHooks: make(hookPool, sizeHookSlots), deleteHooks: make(hookPool, deleteHookSlots)}
 	if source, ok := meta.(NotificationSource); ok {
 		s.wakes = source.Notifications()
 	}
@@ -92,8 +94,11 @@ func (s *Server) now() time.Time {
 	return time.Now()
 }
 func (s *Server) notify(id string) {
+	s.notifyVersion(id, 0)
+}
+func (s *Server) notifyVersion(id string, version uint64) {
 	if _, ok := s.Meta.(interface{ publishesNotifications() }); !ok {
-		s.wakes.notify(id)
+		s.wakes.notify(id, version)
 	}
 }
 
@@ -116,11 +121,11 @@ func (s *Server) expire(m *Metadata) {
 		}
 	}
 }
-func (s *Server) quota(ctx context.Context, p Principal) (Quota, error) {
+func (s *Server) resolveQuota(ctx context.Context, p Principal) (Quota, error) {
 	if s.Quotas == nil {
 		return Quota{}, nil
 	}
-	q, e := bounded(ctx, s, func(c context.Context) (Quota, error) { return s.Quotas.Quota(c, p) })
+	q, e := bounded(ctx, s.quotaHooks, func(c context.Context) (Quota, error) { return s.Quotas.Quota(c, p) })
 	if e == nil && (q.MaxTotalBytes < 0 || q.MaxFolders < 0 || q.MaxFileBytes < 0 || q.MaxFiles < 0) {
 		e = ErrInvalid
 	}
@@ -176,14 +181,17 @@ func (s *Server) allocation(ctx context.Context, m *Metadata, p Principal, f, ol
 	if p != f.Folder.Owner {
 		return ErrDenied
 	}
-	q, e := s.quota(m.ctx, f.Folder.Owner)
+	q, e := m.quota(f.Folder.Owner)
 	if e != nil {
 		return e
 	}
 	if e = limit("owner file bytes", q.MaxFileBytes, f.Folder.Limits.MaxFileBytes); e != nil {
 		return e
 	}
-	bytes, rows := ownerUsage(m, f.Folder.Owner)
+	bytes, rows, e := ownerUsage(m, f.Folder.Owner)
+	if e != nil {
+		return e
+	}
 	if e = ownerLimit(p, f, "owner bytes", q.MaxTotalBytes, bytes); e != nil {
 		return e
 	}
@@ -214,14 +222,23 @@ func (s *Server) CreateFolder(ctx context.Context, p Principal, spec FolderSpec)
 	if spec.Name == "" || strings.ContainsRune(spec.Name, 0) || !utf8.ValidString(spec.Name) || strings.ContainsRune(spec.Description, 0) || !utf8.ValidString(spec.Description) || len(spec.Name) > 255 || len(spec.Description) > 4096 || !s.validCreation(p, spec) || !validLimits(spec.Limits) {
 		return f, ErrInvalid
 	}
+	if s.Quotas != nil {
+		q, e := s.resolveQuota(ctx, p)
+		if e != nil {
+			return f, e
+		}
+		ctx = withQuotaHint(ctx, p, q)
+	}
 	e := s.transaction(ctx, p, "", true, func(m *Metadata) error {
-
-		q, e := s.quota(m.ctx, p)
+		q, e := m.quota(p)
 		if e != nil {
 			return e
 		}
-		count := accountUsage(m, principalKey(p)).Folders
-		if e = limit("owner folders", q.MaxFolders, count+1); e != nil {
+		acct, e := accountUsage(m, principalKey(p))
+		if e != nil {
+			return e
+		}
+		if e = limit("owner folders", q.MaxFolders, acct.Folders+1); e != nil {
 			return e
 		}
 		f = Folder{ID: spec.ID, Owner: p, Name: spec.Name, Description: spec.Description, Limits: spec.Limits, KeyCheck: append([]byte(nil), spec.KeyCheck...)}
@@ -297,6 +314,8 @@ func (s *Server) DeleteFolder(ctx context.Context, p Principal, id string) error
 			return e
 		}
 		f.Deleted = true
+		f.SnapshotVersion = 0
+		f.SnapshotHorizon = 0
 		f.Grants = map[string]Role{}
 		m.Folders[id] = f
 		return nil
@@ -383,7 +402,27 @@ func (s *Server) GetFolder(ctx context.Context, p Principal, id string) (Folder,
 	})
 	return out, e
 }
+
+type folderQuotaHint interface {
+	folderQuotaOwner(ctx context.Context, p Principal, id string) (Principal, bool, error)
+}
+
+func validReserveRequest(r UploadRequest) bool {
+	return validPathID(r.PathID) && r.SealedSize >= 0 && r.SealedSize <= MaxRequestBytes && r.MetadataBytes >= 0 && r.MetadataBytes <= 16384 && (r.SessionID == "" || validID(r.SessionID))
+}
+
 func (s *Server) Reserve(ctx context.Context, p Principal, id string, r UploadRequest) (Ticket, error) {
+	if s.Quotas != nil && p.valid() && validID(id) && validReserveRequest(r) {
+		if hint, ok := s.Meta.(folderQuotaHint); ok {
+			if owner, need, err := hint.folderQuotaOwner(ctx, p, id); err == nil && need {
+				q, e := s.resolveQuota(ctx, owner)
+				if e != nil {
+					return Ticket{}, e
+				}
+				ctx = withQuotaHint(ctx, owner, q)
+			}
+		}
+	}
 	ctx = context.WithValue(ctx, pathsKey{}, []string{r.PathID})
 	ctx = context.WithValue(ctx, ticketPathsKey{}, []string{r.PathID})
 	ctx = context.WithValue(ctx, garbageIDsKey{}, []string{})
@@ -394,7 +433,7 @@ func (s *Server) Reserve(ctx context.Context, p Principal, id string, r UploadRe
 			return e
 		}
 		s.expire(m)
-		if !validPathID(r.PathID) || r.SealedSize < 0 || r.SealedSize > MaxRequestBytes || r.MetadataBytes < 0 || r.MetadataBytes > 16384 || (r.SessionID != "" && !validID(r.SessionID)) {
+		if !validReserveRequest(r) {
 			return ErrInvalid
 		}
 		old := m.Files[id][r.PathID]
@@ -412,7 +451,7 @@ func (s *Server) Reserve(ctx context.Context, p Principal, id string, r UploadRe
 		}
 		q := Quota{}
 		if !f.Allocated {
-			q, e = s.quota(m.ctx, f.Folder.Owner)
+			q, e = m.quota(f.Folder.Owner)
 			if e != nil {
 				return e
 			}
@@ -440,7 +479,10 @@ func (s *Server) Reserve(ctx context.Context, p Principal, id string, r UploadRe
 			return e
 		}
 		if !f.Allocated {
-			bytes, nrows := ownerUsage(m, f.Folder.Owner)
+			bytes, nrows, e := ownerUsage(m, f.Folder.Owner)
+			if e != nil {
+				return e
+			}
 			if e = ownerLimit(p, f, "owner bytes", q.MaxTotalBytes, sat(bytes, delta)); e != nil {
 				return e
 			}
@@ -481,8 +523,6 @@ func (s *Server) ticket(ctx context.Context, p Principal, id, tid string) (Ticke
 	return t, e
 }
 func (s *Server) Upload(ctx context.Context, p Principal, id string, provided Ticket, r io.Reader) error {
-	s.wakes.publication.RLock()
-	defer s.wakes.publication.RUnlock()
 	ctx = context.WithValue(ctx, noFilesKey{}, true)
 	ctx = context.WithValue(ctx, ticketIDsKey{}, []string{provided.ID})
 	ctx = context.WithValue(ctx, garbageIDsKey{}, []string{id + "/" + provided.BlobID})
@@ -494,14 +534,10 @@ func (s *Server) Upload(ctx context.Context, p Principal, id string, provided Ti
 		return s.uploadAgain(ctx, p, id, t, r)
 	}
 	publication := id + "/" + t.BlobID
-	s.wakes.mu.Lock()
-	if s.wakes.active[publication] {
-		s.wakes.mu.Unlock()
+	if !s.wakes.pubs.begin(publication) {
 		return ErrBusy
 	}
-	s.wakes.active[publication] = true
-	s.wakes.mu.Unlock()
-	defer func() { s.wakes.mu.Lock(); delete(s.wakes.active, publication); s.wakes.mu.Unlock() }()
+	defer s.wakes.pubs.end(publication)
 	// claimed is the lease of a direct claim this upload took over. Its URL
 	// may still write until then, so the blob keeps that lease.
 	var claimed time.Time
@@ -567,6 +603,8 @@ func (s *Server) Upload(ctx context.Context, p Principal, id string, provided Ti
 		}
 		if claimed.After(s.now()) {
 			v.Writer, v.Lease = directWriter, claimed
+		} else {
+			v.Writer, v.Lease = "", time.Time{}
 		}
 		return nil
 	}
@@ -576,6 +614,7 @@ func (s *Server) Upload(ctx context.Context, p Principal, id string, provided Ti
 			return ctx.Err()
 		}
 		if !errors.Is(err, ErrDenied) && !errors.Is(err, ErrExpired) {
+			s.cursors.noteUnacked(t)
 			return err
 		}
 		// An invalidated upload may have become garbage during publication.
@@ -599,12 +638,15 @@ func (s *Server) Upload(ctx context.Context, p Principal, id string, provided Ti
 			g.Writing = false
 			if claimed.After(s.now()) {
 				g.Writer, g.Lease = directWriter, claimed
+			} else {
+				g.Writer, g.Lease = "", time.Time{}
 			}
 			m.Garbage[key] = g
 		}
 		return nil
 	})
 	if ack != nil {
+		s.cursors.noteUnacked(t)
 		return ack
 	}
 	if putErr != nil {
@@ -632,16 +674,26 @@ func (s *Server) CancelUpload(ctx context.Context, p Principal, id, tid string) 
 	})
 }
 func baseMatches(f Folder, r Row, base uint64) bool {
-	return r.Version == base || r.Version == 0 && base <= f.Horizon
+	// A page of compaction can advance the horizon past a tombstone
+	// still awaiting collection. Replicas have already forgotten its base.
+	return r.Version == base || r.Version == 0 && base <= f.Horizon ||
+		base == 0 && r.Deleted && r.Version <= f.Horizon
 }
 func (s *Server) Commit(ctx context.Context, p Principal, id string, mut []Mutation) (Delta, error) {
 	paths := make([]string, 0, len(mut))
 	for _, v := range mut {
 		paths = append(paths, v.PathID)
 	}
-	sizes, e := s.commitSizes(ctx, p, id, mut)
+	sizes, quotaOwner, needQuota, e := s.commitSizesAndHint(ctx, p, id, mut)
 	if e != nil {
 		return Delta{}, e
+	}
+	if s.Quotas != nil && needQuota {
+		q, e := s.resolveQuota(ctx, quotaOwner)
+		if e != nil {
+			return Delta{}, e
+		}
+		ctx = withQuotaHint(ctx, quotaOwner, q)
 	}
 	ctx = context.WithValue(ctx, pathsKey{}, paths)
 	ids := []string{}
@@ -687,7 +739,7 @@ func (s *Server) Commit(ctx context.Context, p Principal, id string, mut []Mutat
 		}
 		q := Quota{}
 		if !f.Allocated && needsQuota {
-			q, e = s.quota(m.ctx, f.Folder.Owner)
+			q, e = m.quota(f.Folder.Owner)
 			if e != nil {
 				return e
 			}
@@ -762,7 +814,10 @@ func (s *Server) Commit(ctx context.Context, p Principal, id string, mut []Mutat
 				return e
 			}
 			if !f.Allocated {
-				bytes, rows := ownerUsage(m, f.Folder.Owner)
+				bytes, rows, e := ownerUsage(m, f.Folder.Owner)
+				if e != nil {
+					return e
+				}
 				if e = ownerLimit(p, f, "owner bytes", q.MaxTotalBytes, bytes); e != nil {
 					return e
 				}
@@ -780,7 +835,7 @@ func (s *Server) Commit(ctx context.Context, p Principal, id string, mut []Mutat
 		return nil
 	})
 	if e == nil {
-		s.notify(id)
+		s.notifyVersion(id, out.Version)
 	}
 	return out, e
 }
@@ -866,6 +921,7 @@ func (s *Server) blobAccess(ctx context.Context, p Principal, id, blob string) e
 	})
 }
 func (s *Server) Download(ctx context.Context, p Principal, id, blob string) (io.ReadCloser, error) {
+	epoch, checked := s.wakes.authChanges.Load(), s.now()
 	if e := s.blobAccess(ctx, p, id, blob); e != nil {
 		return nil, e
 	}
@@ -873,7 +929,7 @@ func (s *Server) Download(ctx context.Context, p Principal, id, blob string) (io
 	if e != nil {
 		return nil, e
 	}
-	return &checkedReadCloser{checkedReader{r: r, ctx: ctx, check: func() error { return s.blobAccess(ctx, p, id, blob) }}, r}, nil
+	return &checkedReadCloser{checkedReader{r: r, ctx: ctx, check: func() error { return s.blobAccess(ctx, p, id, blob) }, now: s.now, checked: checked, epoch: epoch, currentEpoch: s.wakes.authChanges.Load}, r}, nil
 }
 
 // DownloadURLs authorizes the entire request before issuing bearer URLs.
@@ -909,11 +965,14 @@ func (s *Server) DownloadURLs(ctx context.Context, p Principal, id string, blobs
 }
 
 type checkedReader struct {
-	r       io.Reader
-	ctx     context.Context
-	check   func() error
-	checked time.Time
-	failure error
+	epoch        uint64
+	currentEpoch func() uint64
+	r            io.Reader
+	ctx          context.Context
+	check        func() error
+	now          func() time.Time
+	checked      time.Time
+	failure      error
 }
 
 func (r *checkedReader) Read(p []byte) (int, error) {
@@ -923,9 +982,19 @@ func (r *checkedReader) Read(p []byte) (int, error) {
 	if r.failure != nil {
 		return 0, r.failure
 	}
-	if r.check != nil && time.Since(r.checked) >= streamCheckInterval {
+	now := time.Now
+	if r.now != nil {
+		now = r.now
+	}
+	if r.currentEpoch != nil {
+		if next := r.currentEpoch(); next != r.epoch {
+			r.epoch = next
+			r.checked = time.Time{}
+		}
+	}
+	if r.check != nil && (r.checked.IsZero() || now().Sub(r.checked) >= streamCheckInterval) {
 		r.failure = r.check()
-		r.checked = time.Now()
+		r.checked = now()
 		if r.failure != nil {
 			return 0, r.failure
 		}
@@ -949,30 +1018,61 @@ func (s *Server) folderVersion(ctx context.Context, p Principal, id string) (uin
 	return f.Version, e
 }
 func (s *Server) Wait(ctx context.Context, p Principal, id string, after uint64) (uint64, error) {
+	return s.wait(ctx, p, id, after, 0)
+}
+func (s *Server) wait(ctx context.Context, p Principal, id string, after uint64, timeout time.Duration) (uint64, error) {
 	if !p.valid() {
 		return 0, ErrDenied
 	}
-	release, e := s.wakes.acquire(p, id)
+	sub := &multiWait{wake: make(chan struct{}, 1)}
+	release, e := s.wakes.acquireFolders(p, []FolderWait{{Folder: id, After: after}}, sub)
 	if e != nil {
 		return 0, e
 	}
 	defer release()
+	version, e := s.folderVersion(ctx, p, id)
+	if e != nil {
+		return 0, e
+	}
+	s.wakes.noteVersion(id, version)
+	if after > version {
+		return 0, ErrInvalid
+	}
+	if version > after {
+		return version, nil
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	for {
-		ch := s.wakes.channel(id)
-		version, e := s.folderVersion(ctx, p, id)
-		if e != nil {
-			return 0, e
-		}
-		if after > version {
-			return 0, ErrInvalid
-		}
-		if version > after {
-			return version, nil
-		}
 		select {
 		case <-ctx.Done():
 			return 0, ctx.Err()
-		case <-ch:
+		case <-sub.wake:
+			woken := sub.take()
+			v, ok := woken[id]
+			if !ok {
+				continue
+			}
+			if v > after {
+				return v, nil
+			}
+			if v > 0 {
+				continue
+			}
+			version, e = s.folderVersion(ctx, p, id)
+			if e != nil {
+				return 0, e
+			}
+			s.wakes.noteVersion(id, version)
+			if after > version {
+				return 0, ErrInvalid
+			}
+			if version > after {
+				return version, nil
+			}
 		}
 	}
 }

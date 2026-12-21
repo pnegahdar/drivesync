@@ -10,14 +10,22 @@ import (
 	"time"
 )
 
+type hookPool chan struct{}
+
+const (
+	quotaHookSlots  = 64
+	sizeHookSlots   = 512
+	deleteHookSlots = 64
+)
+
 // External hooks are bounded, even if they ignore cancellation. The semaphore
 // limits leaked workers from a broken embedding hook.
-func bounded[T any](ctx context.Context, s *Server, fn func(context.Context) (T, error)) (T, error) {
+func bounded[T any](ctx context.Context, pool hookPool, fn func(context.Context) (T, error)) (T, error) {
 	var zero T
 	c, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	select {
-	case s.hookWorkers <- struct{}{}:
+	case pool <- struct{}{}:
 	case <-c.Done():
 		return zero, c.Err()
 	}
@@ -26,7 +34,7 @@ func bounded[T any](ctx context.Context, s *Server, fn func(context.Context) (T,
 		e error
 	}
 	ch := make(chan result, 1)
-	go func() { defer func() { <-s.hookWorkers }(); v, e := fn(c); ch <- result{v, e} }()
+	go func() { defer func() { <-pool }(); v, e := fn(c); ch <- result{v, e} }()
 	select {
 	case r := <-ch:
 		return r.v, r.e
@@ -42,6 +50,16 @@ type ownerKey struct{}
 type ticketIDsKey struct{}
 type ticketPathsKey struct{}
 type garbageIDsKey struct{}
+type quotaHintKey struct{}
+
+type quotaHint struct {
+	owner Principal
+	quota Quota
+}
+
+func withQuotaHint(ctx context.Context, owner Principal, q Quota) context.Context {
+	return context.WithValue(ctx, quotaHintKey{}, quotaHint{owner: owner, quota: q})
+}
 
 func (s *Server) read(ctx context.Context, p Principal, id string, fn func(*Metadata) error) error {
 	return s.transaction(context.WithValue(ctx, readKey{}, true), p, id, false, fn)
@@ -51,17 +69,49 @@ func (s *Server) transaction(ctx context.Context, p Principal, id string, create
 	if !p.valid() {
 		return ErrDenied
 	}
-	txctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	scoped := context.WithValue(txctx, scopeKey{}, Scope{Principal: p, Folder: id, Create: create && id == "", NoFiles: (id == "" && !create) || ctx.Value(noFilesKey{}) == true, ReadOnly: ctx.Value(readKey{}) == true, Write: ctx.Value(readKey{}) != true, Owner: ctx.Value(ownerKey{}) == true, TicketPaths: func() []string { v, _ := ctx.Value(ticketPathsKey{}).([]string); return v }(), Tickets: func() []string { v, _ := ctx.Value(ticketIDsKey{}).([]string); return v }(), Garbage: func() []string { v, _ := ctx.Value(garbageIDsKey{}).([]string); return v }(), Paths: func() []string { v, _ := ctx.Value(pathsKey{}).([]string); return v }()})
-	return s.Meta.Transaction(scoped, func(m *Metadata) error { m.ctx = txctx; return fn(m) })
+	var resolved map[Principal]Quota
+	if hint, ok := ctx.Value(quotaHintKey{}).(quotaHint); ok {
+		resolved = map[Principal]Quota{hint.owner: hint.quota}
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		hasPolicy := s.Quotas != nil
+		txctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		scoped := context.WithValue(txctx, scopeKey{}, Scope{Principal: p, Folder: id, Create: create && id == "", NoFiles: (id == "" && !create) || ctx.Value(noFilesKey{}) == true, ReadOnly: ctx.Value(readKey{}) == true, Write: ctx.Value(readKey{}) != true, Owner: ctx.Value(ownerKey{}) == true, Now: s.now(), TicketPaths: func() []string { v, _ := ctx.Value(ticketPathsKey{}).([]string); return v }(), Tickets: func() []string { v, _ := ctx.Value(ticketIDsKey{}).([]string); return v }(), Garbage: func() []string { v, _ := ctx.Value(garbageIDsKey{}).([]string); return v }(), Paths: func() []string { v, _ := ctx.Value(pathsKey{}).([]string); return v }()})
+		err := s.Meta.Transaction(scoped, func(m *Metadata) error {
+			m.ctx = txctx
+			m.hasQuotaPolicy = hasPolicy
+			m.quotas = resolved
+			return fn(m)
+		})
+		cancel()
+		var need errNeedQuota
+		if !errors.As(err, &need) {
+			return err
+		}
+		if attempt == 1 {
+			return ErrBusy
+		}
+		q, qerr := s.resolveQuota(ctx, need.owner)
+		if qerr != nil {
+			return qerr
+		}
+		if resolved == nil {
+			resolved = map[Principal]Quota{}
+		}
+		resolved[need.owner] = q
+	}
+	return ErrBusy
 }
 func (s *Server) retireTicket(m *Metadata, t Ticket) {
 	if !t.Uploaded && !t.Writing {
 		return
 	}
 	f := m.Folders[t.FolderID]
-	m.Garbage[t.FolderID+"/"+t.BlobID] = Garbage{FolderID: t.FolderID, BlobID: t.BlobID, Owner: f.Folder.Owner, Size: sat(t.SealedSize, RowCost), Writing: t.Writing, Writer: t.Writer, Lease: t.Lease}
+	g := Garbage{FolderID: t.FolderID, BlobID: t.BlobID, Owner: f.Folder.Owner, Size: sat(t.SealedSize, RowCost), Writing: t.Writing, Writer: t.Writer, Lease: t.Lease}
+	if !t.Writing && t.Writer != directWriter || !s.garbageHeld(g) {
+		g.Writing, g.Writer, g.Lease = false, "", time.Time{}
+	}
+	m.Garbage[t.FolderID+"/"+t.BlobID] = g
 }
 func (s *Server) retireRow(m *Metadata, r Row) {
 	if r.BlobID != "" {
@@ -136,23 +186,23 @@ func fileReferences(m *Metadata, folder, blob string) bool {
 	return false
 }
 
-func (s *Server) maintenance(ctx context.Context) (func(), bool, error) {
+func (s *Server) maintenance(ctx context.Context) (context.Context, func(), bool, error) {
 	g, ok := s.Meta.(interface {
-		tryMaintenance(context.Context) (func(), bool, error)
+		tryMaintenance(context.Context) (context.Context, func(), bool, error)
 	})
 	if !ok {
-		return func() {}, true, nil
+		return ctx, func() {}, true, nil
 	}
 	return g.tryMaintenance(ctx)
 }
 
 func (s *Server) runMaintenance(ctx context.Context, run func(context.Context) error) error {
-	release, ok, err := s.maintenance(ctx)
+	mctx, release, ok, err := s.maintenance(ctx)
 	if err != nil || !ok {
 		return err
 	}
 	defer release()
-	return run(ctx)
+	return run(mctx)
 }
 
 // RunGC runs maintenance in a background worker owned by the embedder. Start
@@ -288,18 +338,20 @@ func durableMkdirAll(root *os.Root, p string) error {
 			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 				return ErrInvalid
 			}
-			e = nil
+			continue
 		}
 		if e != nil {
 			return e
 		}
 		d, e := root.Open(path.Dir(component))
 		if e != nil {
+			_ = root.Remove(component)
 			return e
 		}
 		e = syncDirectoryFile(d)
 		d.Close()
 		if e != nil {
+			_ = root.Remove(component)
 			return e
 		}
 	}
@@ -362,14 +414,10 @@ func (s *Server) RecoverUploads(ctx context.Context) error {
 // process per database file. A failed recovery or pass is reported through
 // MaintenanceError and retried; Run returns only when ctx ends, or ErrBusy.
 func (s *Server) Run(ctx context.Context, interval time.Duration) error {
-	s.wakes.mu.Lock()
-	if s.wakes.running {
-		s.wakes.mu.Unlock()
+	if !s.wakes.pubs.startRun() {
 		return ErrBusy
 	}
-	s.wakes.running = true
-	s.wakes.mu.Unlock()
-	defer func() { s.wakes.mu.Lock(); s.wakes.running = false; s.wakes.mu.Unlock() }()
+	defer s.wakes.pubs.stopRun()
 	s.reportMaintenance(ctx, s.RecoverUploads(ctx))
 	return s.RunGC(ctx, interval)
 }

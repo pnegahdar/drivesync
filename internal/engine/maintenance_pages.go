@@ -11,11 +11,13 @@ import (
 // returns no more than its limit.
 
 type pageDialect struct {
-	ph                                 func(int) string
-	table                              func(string) string
-	deleted, blob, bareBlob, deletedAt string
-	blobOf, deletedOf                  func(column string) string
-	query                              func(context.Context, string, ...any) (*sql.Rows, func(), error)
+	ph                                          func(int) string
+	table                                       func(string) string
+	postgres                                    bool
+	native                                      bool
+	version, deleted, blob, bareBlob, deletedAt string
+	versionOf, blobOf, deletedOf                func(column string) string
+	query                                       func(context.Context, string, ...any) (*sql.Rows, func(), error)
 }
 
 func pageRows(ctx context.Context, d pageDialect, q string, args []any, scan func(*sql.Rows) error) error {
@@ -43,40 +45,69 @@ func (d pageDialect) keyRange(column, after, until string) (string, []any) {
 	return q, args
 }
 
-func (d pageDialect) tickets(ctx context.Context, after, until string, limit int) ([]surveyedTicket, error) {
-	where, args := d.keyRange("t.id", after, until)
+// dueRange restricts due rows to due <= now with an optional (due, id) cursor.
+func (d pageDialect) dueRange(now int64, after, until dueKey) (string, []any) {
+	args := []any{now}
+	arg := func(v any) string { args = append(args, v); return d.ph(len(args)) }
+	q := "due<=" + d.ph(1)
+	if after != (dueKey{}) {
+		q += " AND (due,id)>(" + arg(after.due) + "," + arg(after.id) + ")"
+	}
+	if until != (dueKey{}) {
+		q += " AND (due,id)<=(" + arg(until.due) + "," + arg(until.id) + ")"
+	}
+	return q, args
+}
+
+func (d pageDialect) tickets(ctx context.Context, now int64, after, until dueKey, limit int) ([]surveyedTicket, error) {
+	where, args := d.dueRange(now, after, until)
 	args = append(args, limit)
 	out := []surveyedTicket{}
-	e := pageRows(ctx, d, `SELECT t.data, f.data FROM `+d.table("tickets")+` t LEFT JOIN `+d.table("folders")+` f ON f.id=t.folder WHERE `+where+` ORDER BY t.id LIMIT `+d.ph(len(args)), args, func(rows *sql.Rows) error {
-		var ticket, folder []byte
+	e := pageRows(ctx, d, `SELECT due, data FROM `+d.table("tickets")+` WHERE `+where+` ORDER BY due, id LIMIT `+d.ph(len(args)), args, func(rows *sql.Rows) error {
+		var due int64
+		var ticket []byte
 		var t surveyedTicket
-		var f FolderRecord
-		if e := rows.Scan(&ticket, &folder); e != nil {
+		if e := rows.Scan(&due, &ticket); e != nil {
 			return e
 		}
 		if e := json.Unmarshal(ticket, &t.Ticket); e != nil {
 			return e
 		}
-		if len(folder) > 0 {
-			if e := json.Unmarshal(folder, &f); e != nil {
-				return e
-			}
-		}
-		t.epoch, t.folderDeleted = f.AuthEpoch, f.Deleted
+		t.due = due
 		out = append(out, t)
 		return nil
 	})
 	return out, e
 }
 
-func (d pageDialect) ids(ctx context.Context, table, filter, after, until string, limit int) ([]string, error) {
+func (d pageDialect) deletedFolders(ctx context.Context, after, until string, limit int) ([]deletedFolder, error) {
 	where, args := d.keyRange("id", after, until)
 	args = append(args, limit)
-	out := []string{}
-	e := pageRows(ctx, d, `SELECT id FROM `+d.table(table)+` WHERE `+where+filter+` ORDER BY id LIMIT `+d.ph(len(args)), args, func(rows *sql.Rows) error {
+	out := []deletedFolder{}
+	e := pageRows(ctx, d, `SELECT id, data FROM `+d.table("folders")+` WHERE `+where+` AND live=0 ORDER BY id LIMIT `+d.ph(len(args)), args, func(rows *sql.Rows) error {
 		var id string
-		e := rows.Scan(&id)
-		out = append(out, id)
+		var data []byte
+		var f FolderRecord
+		if e := rows.Scan(&id, &data); e != nil {
+			return e
+		}
+		if e := json.Unmarshal(data, &f); e != nil {
+			return e
+		}
+		out = append(out, deletedFolder{id: id, FolderRecord: f})
+		return nil
+	})
+	return out, e
+}
+
+func (d pageDialect) garbage(ctx context.Context, now int64, after, until dueKey, limit int) ([]dueKey, error) {
+	where, args := d.dueRange(now, after, until)
+	args = append(args, limit)
+	out := []dueKey{}
+	e := pageRows(ctx, d, `SELECT due, id FROM `+d.table("garbage")+` WHERE `+where+` ORDER BY due, id LIMIT `+d.ph(len(args)), args, func(rows *sql.Rows) error {
+		var k dueKey
+		e := rows.Scan(&k.due, &k.id)
+		out = append(out, k)
 		return e
 	})
 	return out, e
@@ -84,22 +115,41 @@ func (d pageDialect) ids(ctx context.Context, table, filter, after, until string
 
 // unreferencedGarbage checks tickets and file rows in the statement that reads
 // the garbage, so all three come from one snapshot. OFFSET 0 keeps Postgres
-// probing files_blob for each key; as a join it may read the whole folder.
-func (d pageDialect) unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]Garbage, error) {
-	out := make(map[string]Garbage, len(keys))
-	e := pageRows(ctx, d, `SELECT g.id, g.data FROM `+d.table("garbage")+` g WHERE g.id>=`+d.ph(1)+` AND g.id<=`+d.ph(2)+` AND g.folder=`+d.ph(3)+
-		` AND substr(g.id,34) NOT IN (SELECT `+d.blobOf("t.data")+` FROM `+d.table("tickets")+` t WHERE t.folder=`+d.ph(4)+`)`+
-		` AND NOT EXISTS (SELECT 1 FROM `+d.table("files")+` f WHERE f.folder=`+d.ph(5)+` AND `+d.blobOf("f.data")+`=substr(g.id,34) AND NOT `+d.deletedOf("f.data")+` LIMIT 1 OFFSET 0)`+
-		` ORDER BY g.id LIMIT `+d.ph(6), []any{keys[0], keys[len(keys)-1], folder, folder, folder, len(keys)}, func(rows *sql.Rows) error {
-		var id string
-		var data []byte
-		var g Garbage
-		e := rows.Scan(&id, &data)
-		if e == nil {
-			e = json.Unmarshal(data, &g)
+// probing the (folder, blob) indexes for each key instead of scanning a folder.
+func (d pageDialect) unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]int64, error) {
+	out := make(map[string]int64, len(keys))
+	if len(keys) == 0 {
+		return out, nil
+	}
+	args := []any{folder}
+	where := `g.folder=` + d.ph(1) + ` AND `
+	if d.postgres {
+		args = append(args, keys)
+		where += `g.id=ANY(` + d.ph(2) + `)`
+	} else {
+		where += `g.id IN (`
+		for i, k := range keys {
+			if i > 0 {
+				where += `,`
+			}
+			args = append(args, k)
+			where += d.ph(len(args))
 		}
-		out[id] = g
-		return e
+		where += `)`
+	}
+	arg := func(v any) string { args = append(args, v); return d.ph(len(args)) }
+	q := `SELECT g.id, g.due FROM ` + d.table("garbage") + ` g WHERE ` + where +
+		` AND NOT EXISTS (SELECT 1 FROM ` + d.table("tickets") + ` t WHERE t.folder=` + arg(folder) + ` AND t.blob=substr(g.id,34) LIMIT 1 OFFSET 0)` +
+		` AND NOT EXISTS (SELECT 1 FROM ` + d.table("files") + ` f WHERE f.folder=` + arg(folder) + ` AND ` + d.blobOf("f.data") + `=substr(g.id,34) AND NOT ` + d.deletedOf("f.data") + ` LIMIT 1 OFFSET 0)` +
+		` LIMIT ` + arg(len(keys))
+	e := pageRows(ctx, d, q, args, func(rows *sql.Rows) error {
+		var id string
+		var due int64
+		if err := rows.Scan(&id, &due); err != nil {
+			return err
+		}
+		out[id] = due
+		return nil
 	})
 	return out, e
 }
@@ -147,32 +197,23 @@ func (d pageDialect) folderRows(ctx context.Context, folder string, limit int) (
 }
 
 func (s *SQLiteMetaStore) pages() pageDialect {
-	return pageDialect{
-		ph:        func(int) string { return "?" },
-		table:     func(name string) string { return name },
-		deleted:   `json_extract(data,'$.Deleted')=1`,
-		blob:      `json_extract(data,'$.BlobID')`,
-		bareBlob:  `json_extract(data,'$.BlobID')`,
-		deletedAt: `json_extract(data,'$.DeletedAt')`,
-		blobOf:    func(column string) string { return `json_extract(` + column + `,'$.BlobID')` },
-		deletedOf: func(column string) string { return `COALESCE(json_extract(` + column + `,'$.Deleted'),0)` },
+	d := pageDialect{
+		ph:    func(int) string { return "?" },
+		table: func(name string) string { return name },
 		// Selection stays on WAL readers; no unrelated rows enter a write transaction.
 		query: func(ctx context.Context, q string, args ...any) (*sql.Rows, func(), error) {
 			rows, e := s.reads.QueryContext(ctx, q, args...)
 			return rows, func() {}, e
 		},
 	}
+	applyFileDialect(&d, true, nil)
+	return d
 }
 func (s *PostgresMetaStore) pages() pageDialect {
-	return pageDialect{
-		ph:        func(n int) string { return "$" + strconv.Itoa(n) },
-		table:     s.tbl,
-		deleted:   s.fn("ds_file_deleted") + `(data)`,
-		blob:      s.fn("ds_file_blob") + `(data)`,
-		bareBlob:  `COALESCE(` + s.fn("ds_file_blob") + `(data), '')`,
-		deletedAt: s.fn("ds_file_deleted_at") + `(data)`,
-		blobOf:    func(column string) string { return s.fn("ds_file_blob") + `(` + column + `)` },
-		deletedOf: func(column string) string { return s.fn("ds_file_deleted") + `(` + column + `)` },
+	d := pageDialect{
+		ph:       func(n int) string { return "$" + strconv.Itoa(n) },
+		table:    s.tbl,
+		postgres: true,
 		query: func(ctx context.Context, q string, args ...any) (*sql.Rows, func(), error) {
 			tx, e := s.readTx(ctx)
 			if e != nil {
@@ -186,25 +227,27 @@ func (s *PostgresMetaStore) pages() pageDialect {
 			return rows, func() { tx.Rollback() }, nil
 		},
 	}
+	applyFileDialect(&d, s.isNative(), s.fn)
+	return d
 }
 
-func (s *SQLiteMetaStore) ticketPage(ctx context.Context, after, until string, limit int) ([]surveyedTicket, error) {
-	return s.pages().tickets(ctx, after, until, limit)
+func (s *SQLiteMetaStore) ticketPage(ctx context.Context, now int64, after, until dueKey, limit int) ([]surveyedTicket, error) {
+	return s.pages().tickets(ctx, now, after, until, limit)
 }
-func (s *PostgresMetaStore) ticketPage(ctx context.Context, after, until string, limit int) ([]surveyedTicket, error) {
-	return s.pages().tickets(ctx, after, until, limit)
+func (s *PostgresMetaStore) ticketPage(ctx context.Context, now int64, after, until dueKey, limit int) ([]surveyedTicket, error) {
+	return s.pages().tickets(ctx, now, after, until, limit)
 }
-func (s *SQLiteMetaStore) deletedFolders(ctx context.Context, after, until string, limit int) ([]string, error) {
-	return s.pages().ids(ctx, "folders", " AND live=0", after, until, limit)
+func (s *SQLiteMetaStore) deletedFolders(ctx context.Context, after, until string, limit int) ([]deletedFolder, error) {
+	return s.pages().deletedFolders(ctx, after, until, limit)
 }
-func (s *PostgresMetaStore) deletedFolders(ctx context.Context, after, until string, limit int) ([]string, error) {
-	return s.pages().ids(ctx, "folders", " AND live=0", after, until, limit)
+func (s *PostgresMetaStore) deletedFolders(ctx context.Context, after, until string, limit int) ([]deletedFolder, error) {
+	return s.pages().deletedFolders(ctx, after, until, limit)
 }
-func (s *SQLiteMetaStore) garbagePage(ctx context.Context, after, until string, limit int) ([]string, error) {
-	return s.pages().ids(ctx, "garbage", "", after, until, limit)
+func (s *SQLiteMetaStore) garbagePage(ctx context.Context, now int64, after, until dueKey, limit int) ([]dueKey, error) {
+	return s.pages().garbage(ctx, now, after, until, limit)
 }
-func (s *PostgresMetaStore) garbagePage(ctx context.Context, after, until string, limit int) ([]string, error) {
-	return s.pages().ids(ctx, "garbage", "", after, until, limit)
+func (s *PostgresMetaStore) garbagePage(ctx context.Context, now int64, after, until dueKey, limit int) ([]dueKey, error) {
+	return s.pages().garbage(ctx, now, after, until, limit)
 }
 
 // A batch of 256 held SQLite's one writer past its ceiling on a slow runner.
@@ -212,10 +255,10 @@ func (s *PostgresMetaStore) garbagePage(ctx context.Context, after, until string
 func (s *SQLiteMetaStore) garbageBatch() int   { return 128 }
 func (s *PostgresMetaStore) garbageBatch() int { return 256 }
 
-func (s *SQLiteMetaStore) unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]Garbage, error) {
+func (s *SQLiteMetaStore) unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]int64, error) {
 	return s.pages().unreferencedGarbage(ctx, folder, keys)
 }
-func (s *PostgresMetaStore) unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]Garbage, error) {
+func (s *PostgresMetaStore) unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]int64, error) {
 	return s.pages().unreferencedGarbage(ctx, folder, keys)
 }
 func (s *SQLiteMetaStore) tombstonePage(ctx context.Context, after, until tombstoneKey, cutoff int64, limit int) ([]tombstone, error) {

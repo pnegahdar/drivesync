@@ -67,21 +67,25 @@ func (m *gcPages) saw(n int) {
 	m.most = max(m.most, n)
 	m.mu.Unlock()
 }
-func (m *gcPages) garbagePage(ctx context.Context, after, until string, limit int) ([]string, error) {
+func (m *gcPages) garbagePage(ctx context.Context, now int64, after, until dueKey, limit int) ([]dueKey, error) {
 	if m.garbageFail != nil {
 		if e := m.garbageFail(); e != nil {
 			return nil, e
 		}
 	}
-	keys, e := m.testStore.garbagePage(ctx, after, until, limit)
+	keys, e := m.testStore.garbagePage(ctx, now, after, until, limit)
 	m.saw(len(keys))
 	if h := m.afterPage; h != nil && len(keys) > 0 {
 		m.afterPage = nil
-		h(keys)
+		ids := make([]string, len(keys))
+		for i, k := range keys {
+			ids[i] = k.id
+		}
+		h(ids)
 	}
 	return keys, e
 }
-func (m *gcPages) unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]Garbage, error) {
+func (m *gcPages) unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]int64, error) {
 	if m.confirmFail != nil {
 		if e := m.confirmFail(keys); e != nil {
 			return nil, e
@@ -91,12 +95,12 @@ func (m *gcPages) unreferencedGarbage(ctx context.Context, folder string, keys [
 	m.saw(len(v))
 	return v, e
 }
-func (m *gcPages) ticketPage(ctx context.Context, after, until string, limit int) ([]surveyedTicket, error) {
-	v, e := m.testStore.ticketPage(ctx, after, until, limit)
+func (m *gcPages) ticketPage(ctx context.Context, now int64, after, until dueKey, limit int) ([]surveyedTicket, error) {
+	v, e := m.testStore.ticketPage(ctx, now, after, until, limit)
 	m.saw(len(v))
 	return v, e
 }
-func (m *gcPages) deletedFolders(ctx context.Context, after, until string, limit int) ([]string, error) {
+func (m *gcPages) deletedFolders(ctx context.Context, after, until string, limit int) ([]deletedFolder, error) {
 	v, e := m.testStore.deletedFolders(ctx, after, until, limit)
 	m.saw(len(v))
 	return v, e
@@ -494,14 +498,10 @@ func TestHeldBlobsAreNeverDeleted(t *testing.T) {
 		},
 		"a publication here": {
 			func(x *gcFixture, key string) {
-				x.s.wakes.mu.Lock()
-				x.s.wakes.active[key] = true
-				x.s.wakes.mu.Unlock()
+				x.s.wakes.pubs.begin(key)
 			},
 			func(x *gcFixture, key string) {
-				x.s.wakes.mu.Lock()
-				delete(x.s.wakes.active, key)
-				x.s.wakes.mu.Unlock()
+				x.s.wakes.pubs.end(key)
 			},
 		},
 		"a ticket": {

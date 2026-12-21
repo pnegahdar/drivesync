@@ -44,7 +44,8 @@ const (
 	importReasonAppeared  = "a different file appeared at its path"
 	importReasonExpiring  = "its upload kept expiring"
 
-	importBatch = 16
+	importBatch     = commitBatchLimit
+	importMaxQueued = 2 * importBatch
 )
 
 // ImportBusyWait is how long ImportFolder waits once for another session's
@@ -90,6 +91,23 @@ type importPending struct {
 	expired  bool // reserved again once after ErrExpired
 }
 
+type importJob struct {
+	entry   ImportEntry
+	pid     string
+	base    uint64
+	tries   int
+	request UploadRequest
+}
+
+type importTransferResult struct {
+	job       importJob
+	ticket    Ticket
+	hasTicket bool
+	mutation  Mutation
+	stage     uploadStage
+	err       error
+}
+
 type importer struct {
 	c       Client
 	pages   exportPageReader
@@ -104,7 +122,6 @@ type importer struct {
 	planFiles map[string]bool
 	planDirs  map[string]bool
 
-	batch []*importPending
 	// held is every ticket reserved and not yet committed or in doubt, by
 	// ID: what the import retires when it returns, whatever stopped it.
 	held map[string]Ticket
@@ -152,7 +169,49 @@ func ImportFolder(ctx context.Context, c Client, id string, key FolderKey, sessi
 	if err = im.index(ctx); err != nil {
 		return err
 	}
-	for {
+	pool := newTransferPool(ctx, defaultUploads, func(workCtx context.Context, job importJob) importTransferResult {
+		return im.transfer(workCtx, ctx, job)
+	})
+	committer := newUploadCommitter(importBatch, importNow, func(batch []*importPending) error {
+		return im.commit(ctx, batch)
+	})
+	defer func() {
+		for _, left := range pool.close() {
+			if left.val.hasTicket {
+				im.held[left.val.ticket.ID] = left.val.ticket
+			}
+		}
+		committer.drain()
+	}()
+	eof := false
+	for !eof {
+		for {
+			res, ok := pool.tryPopReady()
+			if !ok {
+				break
+			}
+			if err = im.handleTransfer(ctx, pool, committer, res.val, res.release); err != nil {
+				return err
+			}
+		}
+		if pool.inFlight() >= importMaxQueued {
+			res, got, flushNow, _ := pool.waitNext(false, committer.hasPending(), committer.earliestExpiry(), importNow)
+			if flushNow {
+				if err = committer.flush(); err != nil {
+					return err
+				}
+				continue
+			}
+			if got {
+				if err = im.handleTransfer(ctx, pool, committer, res.val, res.release); err != nil {
+					return err
+				}
+			}
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			continue
+		}
 		if err = ctx.Err(); err != nil {
 			return err
 		}
@@ -161,13 +220,34 @@ func ImportFolder(ctx context.Context, c Client, id string, key FolderKey, sessi
 			return e
 		}
 		if !more {
+			eof = true
 			break
 		}
-		if err = im.add(ctx, entry, 0); err != nil {
+		if err = im.plan(ctx, pool, entry, 0); err != nil {
 			return err
 		}
 	}
-	return im.flush(ctx)
+	for {
+		res, got, flushNow, done := pool.waitNext(true, committer.hasPending(), committer.earliestExpiry(), importNow)
+		if done {
+			break
+		}
+		if flushNow {
+			if err = committer.flush(); err != nil {
+				return err
+			}
+			continue
+		}
+		if got {
+			if err = im.handleTransfer(ctx, pool, committer, res.val, res.release); err != nil {
+				return err
+			}
+		}
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	return committer.flush()
 }
 
 // index reads the pinned current tree: every row's version and blob, and the
@@ -225,9 +305,10 @@ func (im *importer) reject(path, reason string) error {
 	return im.result(path, ImportOutcome{State: ImportRejected, Reason: reason})
 }
 
-// add plans one entry and, when it needs writing, reserves and uploads it.
-// tries counts re-plans after a reservation conflict.
-func (im *importer) add(ctx context.Context, e ImportEntry, tries int) error {
+// plan validates one entry, checks live/planned collisions and adoption, and
+// submits entries that need writing to the transfer pool. tries counts
+// re-plans after a reservation conflict.
+func (im *importer) plan(ctx context.Context, pool *transferPool[importJob, importTransferResult], e ImportEntry, tries int) error {
 	p := e.Path
 	if n, err := NormalizePath(p); err != nil || n != p {
 		return im.reject(p, importReasonName)
@@ -274,10 +355,18 @@ func (im *importer) add(ctx context.Context, e ImportEntry, tries int) error {
 	if known {
 		base = row.version
 	}
-	pending := &importPending{entry: e, pid: pid, base: base}
-	if err := im.write(ctx, pending, tries); err != nil {
-		return err
+	metadataBytes, err := sealedMetadataSize(FileMetadata{Path: e.Path, BlobID: strings.Repeat("0", 32), Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: placeholderHash(e)})
+	if err != nil {
+		return im.reject(e.Path, importReasonName)
 	}
+	if e.Directory {
+		im.planDirs[e.Path] = true
+	} else {
+		im.planFiles[e.Path] = true
+	}
+	sealedSize := SealedSize(e.Size)
+	request := UploadRequest{SessionID: im.session, PathID: pid, BaseVersion: base, SealedSize: sealedSize, MetadataBytes: metadataBytes}
+	pool.submit(importJob{entry: e, pid: pid, base: base, tries: tries, request: request}, sealedSize)
 	return nil
 }
 
@@ -380,74 +469,101 @@ func sourceError(ctx context.Context, e error) error {
 	return errors.Join(errImportSource, e)
 }
 
-// write reserves, uploads, and queues one entry, then flushes a full batch.
-func (im *importer) write(ctx context.Context, p *importPending, tries int) error {
-	e := p.entry
-	metadataBytes, err := sealedMetadataSize(FileMetadata{Path: e.Path, BlobID: strings.Repeat("0", 32), Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: placeholderHash(e)})
-	if err != nil {
-		return im.reject(e.Path, importReasonName)
+// transfer runs inside a pool worker: it reserves (waiting once on ErrBusy),
+// streams sealed content through NewSealReader, and seals metadata without
+// touching importer maps or reporting outcomes.
+func (im *importer) transfer(workCtx, reserveCtx context.Context, job importJob) importTransferResult {
+	if err := workCtx.Err(); err != nil {
+		return importTransferResult{job: job, stage: uploadStageReserve, err: err}
 	}
-	request := UploadRequest{SessionID: im.session, PathID: p.pid, BaseVersion: p.base, SealedSize: SealedSize(e.Size), MetadataBytes: metadataBytes}
-	t, err := im.c.Reserve(ctx, im.id, request)
+	t, err := im.c.Reserve(reserveCtx, im.id, job.request)
 	if errors.Is(err, ErrBusy) {
-		if err = importSleep(ctx, ImportBusyWait); err != nil {
-			return err
+		if se := importSleep(workCtx, ImportBusyWait); se != nil {
+			return importTransferResult{job: job, stage: uploadStageReserve, err: se}
 		}
-		t, err = im.c.Reserve(ctx, im.id, request)
-		if errors.Is(err, ErrBusy) {
+		t, err = im.c.Reserve(reserveCtx, im.id, job.request)
+	}
+	if err != nil {
+		return importTransferResult{job: job, stage: uploadStageReserve, err: err}
+	}
+	if err = workCtx.Err(); err != nil {
+		return importTransferResult{job: job, ticket: t, hasTicket: true, stage: uploadStageTransfer, err: err}
+	}
+	e := job.entry
+	hash, err := im.uploadTicket(workCtx, e, job.pid, t)
+	if err != nil {
+		return importTransferResult{job: job, ticket: t, hasTicket: true, stage: uploadStageTransfer, err: err}
+	}
+	sealed, err := im.crypto.sealMetadata(job.pid, FileMetadata{Path: e.Path, BlobID: t.BlobID, Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: hash})
+	if err != nil {
+		return importTransferResult{job: job, ticket: t, hasTicket: true, stage: uploadStageSealMeta, err: err}
+	}
+	mut := Mutation{PathID: job.pid, BaseVersion: job.base, TicketID: t.ID, Metadata: sealed}
+	return importTransferResult{job: job, ticket: t, hasTicket: true, mutation: mut, stage: uploadStageOK}
+}
+
+func (im *importer) handleTransfer(ctx context.Context, pool *transferPool[importJob, importTransferResult], committer *uploadCommitter[*importPending], res importTransferResult, release func()) error {
+	if res.hasTicket {
+		im.held[res.ticket.ID] = res.ticket
+	}
+	e := res.job.entry
+	switch res.stage {
+	case uploadStageReserve:
+		if release != nil {
+			release()
+		}
+		if errors.Is(res.err, ErrBusy) {
+			im.forgetEntry(e)
 			return im.reject(e.Path, importReasonBusy)
 		}
-	}
-	if err != nil {
 		var limit *LimitError
 		switch {
-		case errors.As(err, &limit) && limit.Limit == "file bytes":
+		case errors.As(res.err, &limit) && limit.Limit == "file bytes":
+			im.forgetEntry(e)
 			return im.reject(e.Path, importReasonFileLimit)
-		case errors.Is(err, ErrConflict) && !errors.As(err, &limit):
+		case errors.Is(res.err, ErrConflict) && !errors.As(res.err, &limit):
 			// An intervening create: read the tree again and plan the entry anew.
-			if tries >= 2 {
+			im.forgetEntry(e)
+			if res.job.tries >= 2 {
 				return im.reject(e.Path, importReasonAppeared)
 			}
-			if err = im.index(ctx); err != nil {
+			if err := im.index(ctx); err != nil {
 				return err
 			}
-			return im.add(ctx, e, tries+1)
+			return im.plan(ctx, pool, e, res.job.tries+1)
 		}
-		return err
-	}
-	p.ticket = t
-	im.held[t.ID] = t
-	hash, err := im.upload(ctx, p)
-	if err != nil {
+		im.forgetEntry(e)
+		return res.err
+	case uploadStageTransfer:
+		if release != nil {
+			release()
+		}
 		if ce := ctx.Err(); ce != nil {
 			return ce
 		}
-		if errors.Is(err, errImportSource) || errors.Is(err, errImportOpen) {
-			return im.reject(e.Path, reasonOf(err))
+		if errors.Is(res.err, errImportSource) || errors.Is(res.err, errImportOpen) {
+			if ce := im.c.CancelUpload(context.WithoutCancel(ctx), im.id, res.ticket.ID); ce == nil || errors.Is(ce, ErrDenied) {
+				delete(im.held, res.ticket.ID)
+			}
+			im.forgetEntry(e)
+			return im.reject(e.Path, reasonOf(res.err))
 		}
-		return err
-	}
-	sealed, err := im.crypto.sealMetadata(p.pid, FileMetadata{Path: e.Path, BlobID: t.BlobID, Size: e.Size, Mode: e.mode(), Directory: e.Directory, Hash: hash})
-	if err != nil {
-		return err
-	}
-	p.mutation = Mutation{PathID: p.pid, BaseVersion: p.base, TicketID: t.ID, Metadata: sealed}
-	if e.Directory {
-		im.planDirs[e.Path] = true
-	} else {
-		im.planFiles[e.Path] = true
-	}
-	// Do not let a slow next transfer expire tickets already queued.
-	if len(im.batch) > 0 && importNow().Add(time.Second).After(im.batch[0].ticket.Expires) {
-		if err := im.flush(ctx); err != nil {
-			return err
+		return res.err
+	case uploadStageSealMeta:
+		if release != nil {
+			release()
 		}
+		return res.err
+	default:
+		pending := &importPending{
+			entry:    e,
+			pid:      res.job.pid,
+			base:     res.job.base,
+			ticket:   res.ticket,
+			mutation: res.mutation,
+		}
+		return committer.add(pending, 1, res.ticket.SealedSize, res.ticket.Expires, release)
 	}
-	im.batch = append(im.batch, p)
-	if len(im.batch) >= importBatch || e.Size > ChunkSize {
-		return im.flush(ctx)
-	}
-	return nil
 }
 
 var errImportOpen = errors.New("import source unreadable")
@@ -459,10 +575,9 @@ func placeholderHash(e ImportEntry) string {
 	return strings.Repeat("0", 64)
 }
 
-// upload streams the entry's sealed content to its ticket and returns the
+// uploadTicket streams the entry's sealed content to t and returns the
 // plaintext BLAKE3, or "directory".
-func (im *importer) upload(ctx context.Context, p *importPending) (string, error) {
-	e := p.entry
+func (im *importer) uploadTicket(ctx context.Context, e ImportEntry, pid string, t Ticket) (string, error) {
 	var src io.ReadCloser = io.NopCloser(strings.NewReader(""))
 	if !e.Directory {
 		s, err := e.Open(ctx)
@@ -474,19 +589,12 @@ func (im *importer) upload(ctx context.Context, p *importPending) (string, error
 		}
 		src = s
 	}
-	defer src.Close()
 	h := blake3.New()
 	exact := &exactSource{ctx: ctx, r: src, left: e.Size}
-	pr, pw := io.Pipe()
-	sealed := make(chan error, 1)
-	go func() {
-		e := SealContent(pw, io.TeeReader(exact, h), im.crypto.key, im.id, p.ticket.BlobID, p.pid)
-		_ = pw.CloseWithError(e)
-		sealed <- e
-	}()
-	err := im.c.Upload(ctx, im.id, p.ticket, pr)
-	_ = pr.CloseWithError(err)
-	se := <-sealed
+	sr := newSealReader(io.TeeReader(exact, h), im.crypto.key, im.id, t.BlobID, pid)
+	err := im.c.Upload(ctx, im.id, t, sr)
+	se := sr.finish()
+	_ = src.Close()
 	if se != nil && (errors.Is(se, errImportSource) || ctx.Err() != nil) {
 		return "", se
 	}
@@ -506,18 +614,6 @@ func (im *importer) upload(ctx context.Context, p *importPending) (string, error
 		return "directory", nil
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// flush commits the queued batch and reports each path once its outcome is final.
-func (im *importer) flush(ctx context.Context) error {
-	for len(im.batch) > 0 {
-		batch := im.batch
-		im.batch = nil
-		if err := im.commit(ctx, batch); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (im *importer) commit(ctx context.Context, batch []*importPending) error {
@@ -544,7 +640,6 @@ func (im *importer) commit(ctx context.Context, batch []*importPending) error {
 		case errors.As(err, &conflict):
 			// Read each conflicting path: our BlobID there means it landed.
 			if e := im.index(ctx); e != nil {
-				im.batch = append(batch, im.batch...)
 				return e
 			}
 			lost := map[string]bool{}
@@ -560,7 +655,6 @@ func (im *importer) commit(ctx context.Context, batch []*importPending) error {
 				if row, ok := im.rows[p.pid]; ok && !row.deleted && row.blob == p.ticket.BlobID {
 					im.landed(p)
 					if e := im.result(p.entry.Path, ImportOutcome{State: ImportImported}); e != nil {
-						im.batch = append(rest, im.batch...)
 						return e
 					}
 					continue
@@ -571,7 +665,6 @@ func (im *importer) commit(ctx context.Context, batch []*importPending) error {
 				}
 				im.forget(p)
 				if e := im.reject(p.entry.Path, importReasonAppeared); e != nil {
-					im.batch = append(rest, im.batch...)
 					return e
 				}
 			}
@@ -582,7 +675,6 @@ func (im *importer) commit(ctx context.Context, batch []*importPending) error {
 				if p.expired {
 					im.forget(p)
 					if e := im.reject(p.entry.Path, importReasonExpiring); e != nil {
-						im.batch = append(again, im.batch...)
 						return e
 					}
 					continue
@@ -610,7 +702,6 @@ func (im *importer) commit(ctx context.Context, batch []*importPending) error {
 			im.forget(p)
 			return im.reject(p.entry.Path, importReasonFileLimit)
 		case errors.As(err, &limit) || errors.Is(err, ErrQuota):
-			im.batch = append(batch, im.batch...)
 			return err
 		case commitRefused(err):
 			// The server answered and rolled the batch back: its tickets stay
@@ -653,7 +744,7 @@ func (im *importer) rewrite(ctx context.Context, p *importPending) error {
 	}
 	p.ticket = t
 	im.held[t.ID] = t
-	hash, err := im.upload(ctx, p)
+	hash, err := im.uploadTicket(ctx, e, p.pid, t)
 	if err != nil {
 		if errors.Is(err, errImportSource) || errors.Is(err, errImportOpen) {
 			return im.reject(e.Path, reasonOf(err))
@@ -685,8 +776,13 @@ func (im *importer) landed(p *importPending) {
 	}
 }
 
+// forgetEntry drops an entry's path from the planned sets.
+func (im *importer) forgetEntry(e ImportEntry) {
+	delete(im.planDirs, e.Path)
+	delete(im.planFiles, e.Path)
+}
+
 // forget drops a path that won't land from the planned sets.
 func (im *importer) forget(p *importPending) {
-	delete(im.planDirs, p.entry.Path)
-	delete(im.planFiles, p.entry.Path)
+	im.forgetEntry(p.entry)
 }

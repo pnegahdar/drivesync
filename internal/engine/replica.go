@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"maps"
 	"os"
 	"path"
@@ -49,6 +48,8 @@ type Options struct {
 	OnDemand bool
 	// Downloads bounds concurrent blob downloads; zero selects 8.
 	Downloads int
+	// Uploads bounds concurrent blob uploads; zero selects 8.
+	Uploads int
 	// MaxPlaceholders (default 20,000, breadth first) and MaxFolderPlaceholders
 	// (default 1,000 direct entries) bound placeholders; past either, a folder collapses.
 	MaxPlaceholders, MaxFolderPlaceholders int
@@ -92,15 +93,25 @@ type IndexEntry struct {
 	Version                                               uint64
 	Size                                                  int64
 	Dev, Inode                                            uint64
+	Mtime, Ctime                                          int64
 	Mode                                                  uint32
 	Placeholder, RemoteOnly, Deleted, Awaiting, Directory bool
 }
 type LocalFile struct {
-	Path, Local, Hash string
-	Size              int64
-	Mode              uint32
-	Directory         bool
+	Path, Local string
+	Hash        [32]byte
+	Size        int64
+	Mode        uint32
+	Directory   bool
 }
+
+func (v LocalFile) hashString() string {
+	if v.Directory {
+		return "directory"
+	}
+	return hex.EncodeToString(v.Hash[:])
+}
+
 type pendingRow struct {
 	Row     Row
 	Kind    string
@@ -130,7 +141,6 @@ type Replica struct {
 	fetching           map[string]*fetchFlight
 	identity           rootIdentity
 	allowMassDelete    bool
-	tombstones         map[string]uint64
 	retryAt            map[string]time.Time
 	retryNotes         map[string]retryNote
 
@@ -156,8 +166,11 @@ type Replica struct {
 	adoption          bool
 	index             map[string]IndexEntry
 	awaiting          int
-	remoteOnlyPaths   map[string]bool
-	placeholderPaths  map[string]bool
+	remoteOnlyPaths   map[string]struct{}
+	placeholderPaths  map[string]struct{}
+	dirs              map[string]*dirCount
+	materialized      int
+	lastStatus        []byte
 	metadataOpens     int64
 	exactListings     int64
 	placeholderStats  int64
@@ -167,15 +180,17 @@ type Replica struct {
 	byLocal           map[string]string
 	byFold            map[string]string
 	version           uint64
+	horizon           uint64
 	syncMu            sync.Mutex
 	mu                sync.Mutex
 	status            Status
 	quarantine        map[string]Row
 	ignoredRows       map[string]Row
 	retryRows         map[string]Row
+	hasPendingDB      bool
 	blockedLocal      map[string]bool
 	scanBounds        *dirBounds
-	scanHashes        map[string]scanHash
+	pendingHashes     map[string]pendingHash
 	lastScanned       *scanMemo       // the last scan's result, under syncMu
 	touched           map[string]bool // folded local folders whose tracked entries changed since the last scan, under syncMu
 	rejected          map[string]Rejection
@@ -234,6 +249,12 @@ func Attach(ctx context.Context, c Client, id string, k FolderKey, dir string, o
 	if o.Downloads > 256 {
 		o.Downloads = 256
 	}
+	if o.Uploads <= 0 {
+		o.Uploads = defaultUploads
+	}
+	if o.Uploads > maxUploads {
+		o.Uploads = maxUploads
+	}
 	if o.MaxPlaceholders <= 0 {
 		o.MaxPlaceholders = 20000
 	}
@@ -262,11 +283,16 @@ func Attach(ctx context.Context, c Client, id string, k FolderKey, dir string, o
 		return nil, e
 	}
 	defer release()
-	if e = checkAttachments(ctx, dir, id); e != nil {
+	if e = checkAttachments(ctx, dir, id, false, nil); e != nil {
 		return nil, e
 	}
 	if o.Moved {
 		if e = relocateMovedRoot(dir, id, o.StateDir); e != nil {
+			return nil, e
+		}
+	}
+	if !hasBoundState(dir, id, o.StateDir) {
+		if e = checkAttachments(ctx, dir, id, true, attachmentIgnoreRules(dir, o.Ignore, o.GuideName)); e != nil {
 			return nil, e
 		}
 	}
@@ -332,7 +358,7 @@ func Attach(ctx context.Context, c Client, id string, k FolderKey, dir string, o
 		}
 	}
 	rctx, cancel := context.WithCancel(context.Background())
-	r := &Replica{missingDeferred: map[string]uint64{}, tombstones: map[string]uint64{}, retryAt: map[string]time.Time{}, retryNotes: map[string]retryNote{}, session: session, quarantine: map[string]Row{}, ignoredRows: map[string]Row{}, retryRows: map[string]Row{}, blockedLocal: map[string]bool{}, client: c, folder: id, crypto: newFolderCrypto(k, id), dir: dir, opts: o, root: root, db: db, lock: lock, index: map[string]IndexEntry{}, byID: map[[32]byte]string{}, byLocal: map[string]string{}, byFold: map[string]string{}, rejected: map[string]Rejection{}, ctx: rctx, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1), changed: make(chan struct{}, 1), rescheduled: make(chan struct{}, 1), fullInterval: fullCheckInterval, now: time.Now, mono: time.Now, after: time.After}
+	r := &Replica{missingDeferred: map[string]uint64{}, retryAt: map[string]time.Time{}, retryNotes: map[string]retryNote{}, session: session, quarantine: map[string]Row{}, ignoredRows: map[string]Row{}, retryRows: map[string]Row{}, blockedLocal: map[string]bool{}, client: c, folder: id, crypto: newFolderCrypto(k, id), dir: dir, opts: o, root: root, db: db, lock: lock, index: map[string]IndexEntry{}, byID: map[[32]byte]string{}, byLocal: map[string]string{}, byFold: map[string]string{}, rejected: map[string]Rejection{}, ctx: rctx, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1), changed: make(chan struct{}, 1), rescheduled: make(chan struct{}, 1), fullInterval: fullCheckInterval, now: time.Now, mono: time.Now, after: time.After}
 	r.holdRoot(root)
 	r.watchRules(compileIgnoreRules(o.Ignore, o.GuideName))
 	r.downloadSlots = make(chan struct{}, o.Downloads)
@@ -358,35 +384,13 @@ func Attach(ctx context.Context, c Client, id string, k FolderKey, dir string, o
 	r.probeRootSpelling()
 	cleanupBase := cleanup
 	cleanup = func() { r.rootLock.Close(); cleanupBase() }
-	tombs, e := db.Query("SELECT id,version FROM tombstones")
-	if e != nil {
-		cancel()
-		cleanup()
-		return nil, e
-	}
-	for tombs.Next() {
-		var pid string
-		var version uint64
-		if e = tombs.Scan(&pid, &version); e != nil {
-			break
-		}
-		r.tombstones[pid] = version
-	}
-	if e == nil {
-		e = tombs.Err()
-	}
-	tombs.Close()
-	if e != nil {
-		cancel()
-		cleanup()
-		return nil, e
-	}
 	if e = loadIndex(db, func(v IndexEntry) error { r.Remember(v); return nil }); e != nil {
 		cancel()
 		cleanup()
 		return nil, e
 	}
 	_ = db.QueryRow("SELECT value FROM config WHERE key='version'").Scan(&r.version)
+	r.horizon = loadHorizon(db)
 	var collapsed string
 	_ = db.QueryRow("SELECT value FROM config WHERE key='collapsed'").Scan(&collapsed)
 	r.collapsed = map[string]bool{}
@@ -423,6 +427,7 @@ func Attach(ctx context.Context, c Client, id string, k FolderKey, dir string, o
 			cleanup()
 			return nil, pe
 		}
+		r.hasPendingDB = true
 		switch saved.Kind {
 		case "ignored":
 			r.ignoredRows[pid] = saved.Row
@@ -450,14 +455,6 @@ func Attach(ctx context.Context, c Client, id string, k FolderKey, dir string, o
 			_ = os.Remove(filepath.Join(o.StateDir, item.Name()))
 		}
 	}
-	// Staging files never become user content after a crash.
-	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, e error) error {
-		if e == nil && !d.IsDir() && strings.HasPrefix(d.Name(), ".drivesync-tmp-") {
-			rel, _ := filepath.Rel(dir, p)
-			_ = root.Remove(rel)
-		}
-		return nil
-	})
 	if o.Manual {
 		r.status.Watcher = "manual"
 		close(r.done)
@@ -503,6 +500,14 @@ func (r *Replica) addError(e error) {
 	r.status.Errors = append(r.status.Errors, e.Error())
 	if len(r.status.Errors) > 20 {
 		r.status.Errors = r.status.Errors[len(r.status.Errors)-20:]
+	}
+}
+func (r *Replica) addConflict(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.status.Conflicts = append(r.status.Conflicts, name)
+	if len(r.status.Conflicts) > 20 {
+		r.status.Conflicts = r.status.Conflicts[len(r.status.Conflicts)-20:]
 	}
 }
 func (r *Replica) Close() error {
@@ -590,13 +595,15 @@ func (r *Replica) listen(v uint64) {
 }
 func (r *Replica) save(v IndexEntry) error {
 	r.guidesDirty = true
-	if v.Directory && !v.Deleted && !v.RemoteOnly && v.Inode == 0 {
+	if v.Deleted {
+		v.Mtime, v.Ctime = 0, 0
+	} else if v.Directory && !v.RemoteOnly && v.Inode == 0 {
 		if info, e := r.root.Lstat(v.Local); e == nil && info.IsDir() {
 			v.Dev, v.Inode = device(info), inodeOf(info)
 		}
 	}
 	if !v.Deleted {
-		if other, ok := r.byLocal[v.Local]; ok && other != v.Path && !r.index[other].Deleted {
+		if other, ok := r.pathByLocal(v.Local); ok && other != v.Path && !r.index[other].Deleted {
 			return fmt.Errorf("local path already mapped: %s", v.Local)
 		}
 	}
@@ -610,6 +617,16 @@ func (r *Replica) save(v IndexEntry) error {
 	return e
 }
 
+func (r *Replica) stampFile(entry IndexEntry) IndexEntry {
+	if info, e := r.root.Lstat(entry.Local); e == nil && info.Mode().IsRegular() {
+		entry.Dev, entry.Inode = device(info), inodeOf(info)
+		if sig, ok := statSignature(info); ok && sig.size == entry.Size && sig.settledBefore(time.Now()) {
+			entry.Mtime, entry.Ctime = sig.mtime, sig.ctime
+		}
+	}
+	return entry
+}
+
 // saveEntries persists a committed authority batch before changing the local
 // lookup maps. A tombstone and its replacement may share a local spelling.
 func (r *Replica) saveEntries(entries []IndexEntry) error {
@@ -618,9 +635,22 @@ func (r *Replica) saveEntries(entries []IndexEntry) error {
 	}
 	replaced := make(map[string]IndexEntry, len(entries))
 	for n, v := range entries {
-		if v.Directory && !v.Deleted && !v.RemoteOnly && v.Inode == 0 {
+		if v.Deleted {
+			v.Mtime, v.Ctime = 0, 0
+			entries[n] = v
+		} else if v.Directory && !v.RemoteOnly && v.Inode == 0 {
 			if info, err := r.root.Lstat(v.Local); err == nil && info.IsDir() {
 				v.Dev, v.Inode = device(info), inodeOf(info)
+				entries[n] = v
+			}
+		} else if !v.Directory && !v.Placeholder && !v.RemoteOnly {
+			if info, err := r.root.Lstat(v.Local); err == nil && info.Mode().IsRegular() {
+				v.Dev, v.Inode = device(info), inodeOf(info)
+				if sig, ok := statSignature(info); ok {
+					if sh, ok := r.pendingHashes[v.Local]; ok && sh.sig == sig && sh.hash == v.Hash {
+						v.Mtime, v.Ctime = sig.mtime, sig.ctime
+					}
+				}
 				entries[n] = v
 			}
 		}
@@ -634,7 +664,7 @@ func (r *Replica) saveEntries(entries []IndexEntry) error {
 		if other := locals[v.Local]; other != "" && other != v.Path {
 			return fmt.Errorf("local path already mapped: %s", v.Local)
 		}
-		if other := r.byLocal[v.Local]; other != "" && other != v.Path {
+		if other, ok := r.pathByLocal(v.Local); ok && other != v.Path {
 			next, changing := replaced[other]
 			if !changing || !next.Deleted && next.Local == v.Local {
 				return fmt.Errorf("local path already mapped: %s", v.Local)
@@ -659,12 +689,18 @@ func (r *Replica) saveEntries(entries []IndexEntry) error {
 	return nil
 }
 
-func (r *Replica) forget(p string) error {
-	e := storeIndex(r.ctx, r.db, nil, []string{p})
-	if e == nil {
+func (r *Replica) forgetAll(paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	if e := storeIndex(r.ctx, r.db, nil, paths); e != nil {
+		return e
+	}
+	r.guidesDirty = true
+	for _, p := range paths {
 		r.unremember(p)
 	}
-	return e
+	return nil
 }
 
 type ignoreRule struct {
@@ -747,11 +783,11 @@ func (rules *ignoreRules) ignoreOne(p string, dir bool) bool {
 }
 
 func (r *Replica) remotePath(local string) string {
-	if p, ok := r.byLocal[local]; ok {
+	if p, ok := r.pathByLocal(local); ok {
 		return p
 	}
 	for parent := path.Dir(local); parent != "."; parent = path.Dir(parent) {
-		if remote, ok := r.byLocal[parent]; ok {
+		if remote, ok := r.pathByLocal(parent); ok {
 			v := r.index[remote]
 			if v.Directory && !v.Deleted {
 				return remote + strings.TrimPrefix(local, parent)
@@ -811,14 +847,6 @@ func (r *Replica) scanWith(patterns *ignoreRules, scope *scanScope) (map[string]
 	// directory; files reuse that result instead of stating the root again.
 	r.scanBounds = &dirBounds{dev: device(rootInfo), seen: map[string]error{}}
 	defer func() { r.scanBounds = nil }()
-	r.mu.Lock()
-	prior := r.scanHashes
-	r.mu.Unlock()
-	size := len(prior)
-	if scope != nil {
-		size = 0
-	}
-	next := make(map[string]scanHash, size)
 	skipped := []string{}
 	for _, rule := range patterns.raw {
 		raw := strings.TrimSpace(rule)
@@ -828,18 +856,39 @@ func (r *Replica) scanWith(patterns *ignoreRules, scope *scanScope) (map[string]
 		}
 	}
 	// Directory handles bound every entry to one single-component stat.
-	s, e := r.scanTree(patterns, prior, next, out, scope)
+	s, e := r.scanTree(patterns, out, scope)
 	if errors.Is(e, errScopeStale) {
 		return nil, scanChanges{}, e
+	}
+	if e == nil {
+		if len(s.settledIndex) > 0 {
+			if se := storeIndex(r.ctx, r.db, s.settledIndex, nil); se == nil {
+				for _, entry := range s.settledIndex {
+					r.index[entry.Path] = entry
+					delete(r.pendingHashes, entry.Local)
+				}
+			}
+		}
+		if scope == nil {
+			r.pendingHashes = s.pending
+		} else {
+			for local := range r.pendingHashes {
+				if !s.carries(local) {
+					delete(r.pendingHashes, local)
+				}
+			}
+			if len(s.pending) > 0 {
+				if r.pendingHashes == nil {
+					r.pendingHashes = make(map[string]pendingHash, len(s.pending))
+				}
+				maps.Copy(r.pendingHashes, s.pending)
+			}
+		}
 	}
 	for _, n := range s.notes {
 		skipped = append(skipped, n.text)
 	}
 	r.mu.Lock()
-	if s.changes.paths != nil {
-		next = scope.memo.hashes
-	}
-	r.scanHashes = next
 	r.status.Skipped = skipped
 	watching := r.local.watching
 	r.mu.Unlock()
@@ -906,14 +955,10 @@ func (r *Replica) safe(p string) error {
 	}
 	return nil
 }
-func (r *Replica) inspect(p, local string) (LocalFile, error) {
-	return r.inspectScan(p, local, nil, nil)
-}
 
-// inspectScan reuses the hash from the previous scan when a regular file's
-// stat signature is unchanged, so a rescan reads only files that changed.
-// Nil maps always read the file.
-func (r *Replica) inspectScan(p, local string, prior, next map[string]scanHash) (LocalFile, error) {
+// inspect reuses the indexed hash when a regular file's stat signature matches
+// what was hashed, falling back to pendingHashes for unsettled/uncommitted work.
+func (r *Replica) inspect(p, local string) (LocalFile, error) {
 	v := LocalFile{Path: p, Local: local}
 	if e := r.safe(local); e != nil {
 		return v, e
@@ -922,67 +967,78 @@ func (r *Replica) inspectScan(p, local string, prior, next map[string]scanHash) 
 	if e != nil {
 		return v, e
 	}
-	return r.inspectStat(r.root, local, p, local, before, prior, next)
+	v, _, _, e = r.inspectStat(r.root, local, p, local, before)
+	return v, e
 }
 
-// inspectStat finishes inspectScan for before, a no-follow stat of name in
-// dir. name is one component of a verified directory handle or the whole
-// rooted path; the file is opened through dir by that same name.
-func (r *Replica) inspectStat(dir *os.Root, name, p, local string, before os.FileInfo, prior, next map[string]scanHash) (LocalFile, error) {
+// inspectStat finishes inspect for before, a no-follow stat of name in dir.
+// name is one component of a verified directory handle or the whole rooted
+// path; the file is opened through dir by that same name.
+func (r *Replica) inspectStat(dir *os.Root, name, p, local string, before os.FileInfo) (LocalFile, fileSignature, bool, error) {
 	v := LocalFile{Path: p, Local: local}
 	if v, ok, err := r.inspectPlaceholder(p, local, before); ok || err != nil {
-		return v, err
+		return v, fileSignature{}, false, err
 	}
 	if !before.IsDir() && !before.Mode().IsRegular() {
-		return v, fmt.Errorf("%w: unsupported entry %s", errLocalObstacle, local)
+		return v, fileSignature{}, false, fmt.Errorf("%w: unsupported entry %s", errLocalObstacle, local)
 	}
 	if before.Mode().IsRegular() {
 		if sig, ok := statSignature(before); ok {
-			if cached, ok := prior[local]; ok && cached.sig == sig {
-				next[local] = cached
+			if i, ok := r.index[p]; ok {
+				if h, ok := i.memo(sig); ok {
+					v.Mode = uint32(before.Mode().Perm())
+					v.Size = before.Size()
+					v.Hash = h
+					return v, sig, false, nil
+				}
+			}
+			if cached, ok := r.pendingHashes[local]; ok && cached.sig == sig {
 				v.Mode = uint32(before.Mode().Perm())
 				v.Size = before.Size()
 				v.Hash = cached.hash
-				return v, nil
+				return v, sig, true, nil
 			}
 		}
 	}
 	f, e := openLocal(dir, name)
 	if e != nil {
-		return v, e
+		return v, fileSignature{}, false, e
 	}
 	defer f.Close()
 	s, e := f.Stat()
 	if e != nil {
-		return v, e
+		return v, fileSignature{}, false, e
 	}
 	if !os.SameFile(before, s) || (!s.IsDir() && !s.Mode().IsRegular()) {
-		return v, fmt.Errorf("%w: unsupported entry %s", errLocalObstacle, local)
+		return v, fileSignature{}, false, fmt.Errorf("%w: unsupported entry %s", errLocalObstacle, local)
 	}
 	v.Mode = uint32(s.Mode().Perm())
 	v.Directory = s.IsDir()
 	v.Size = s.Size()
 	if v.Directory {
-		v.Hash = "directory"
 		v.Size = 0
-		return v, nil
+		return v, fileSignature{}, false, nil
 	}
 	if !s.Mode().IsRegular() {
-		return v, fmt.Errorf("%w: unsupported entry %s", errLocalObstacle, local)
+		return v, fileSignature{}, false, fmt.Errorf("%w: unsupported entry %s", errLocalObstacle, local)
 	}
 	started := time.Now()
 	h := blake3.New()
 	if _, e = io.CopyN(h, f, v.Size); e != nil {
-		return v, e
+		return v, fileSignature{}, false, e
 	}
-	v.Hash = fmt.Sprintf("%x", h.Sum(nil))
-	if sig, ok := statSignature(s); ok && next != nil && sig.settledBefore(started) {
-		next[local] = scanHash{sig: sig, hash: v.Hash}
+	v.Hash = [32]byte(h.Sum(v.Hash[:0]))
+	if sig, ok := statSignature(s); ok && sig.settledBefore(started) {
+		if after, ae := f.Stat(); ae == nil {
+			if afterSig, aok := statSignature(after); aok && afterSig == sig {
+				return v, sig, true, nil
+			}
+		}
 	}
-	return v, nil
+	return v, fileSignature{}, false, nil
 }
 func sameFile(v LocalFile, i IndexEntry) bool {
-	return !i.Deleted && v.Hash == i.hashString() && v.Directory == i.Directory && v.Mode&0100 == i.Mode&0100
+	return !i.Deleted && v.Hash == i.Hash && v.Directory == i.Directory && v.Mode&0100 == i.Mode&0100
 }
 
 // Sync always asks the authority, so it returns caught up with every change
@@ -1037,7 +1093,6 @@ func (r *Replica) syncPass(ctx context.Context, background bool) error {
 	} else if checked {
 		r.lastFull = started
 	}
-	tightenState(r.opts.StateDir)
 	return e
 }
 
@@ -1155,7 +1210,11 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 	heldDeletes := map[string]bool{}
 	// Build candidate indexes once. Scan contains exact on-disk spelling and
 	// already excludes unreadable trees, so no per-candidate directory listing.
-	hashes := map[string][]string{}
+	type renameHash struct {
+		digest    [32]byte
+		directory bool
+	}
+	hashes := map[renameHash][]string{}
 	folded := map[string][]string{}
 	presentLocal := map[string]bool{}
 	for _, v := range local {
@@ -1175,28 +1234,35 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 				continue
 			}
 		}
-		hashes[i.hashString()] = append(hashes[i.hashString()], old)
+		key := renameHash{i.Hash, i.Directory}
+		hashes[key] = append(hashes[key], old)
 		folded[foldPath(i.Local)] = append(folded[foldPath(i.Local)], old)
 	}
-	takeCandidate := func(candidates map[string][]string, key string, directory bool) string {
-		for len(candidates[key]) > 0 {
-			list := candidates[key]
+	takeCandidate := func(list []string, directory bool) (string, []string) {
+		for len(list) > 0 {
 			old := list[len(list)-1]
-			candidates[key] = list[:len(list)-1]
+			list = list[:len(list)-1]
 			if !heldDeletes[old] && r.index[old].Directory == directory {
-				return old
+				return old, list
 			}
 		}
-		return ""
+		return "", list
 	}
 	for _, p := range paths {
 		v := local[p]
 		if i, known := r.index[p]; known && !i.Deleted {
 			continue
 		}
-		old := takeCandidate(hashes, v.Hash, v.Directory)
+		key := renameHash{v.Hash, v.Directory}
+		var old string
+		if candidates, ok := hashes[key]; ok {
+			old, hashes[key] = takeCandidate(candidates, v.Directory)
+		}
 		if old == "" {
-			old = takeCandidate(folded, foldPath(v.Local), v.Directory)
+			key := foldPath(v.Local)
+			if candidates, ok := folded[key]; ok {
+				old, folded[key] = takeCandidate(candidates, v.Directory)
+			}
 		}
 		if old != "" {
 			renames[p] = old
@@ -1337,7 +1403,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 			}
 			if isLimit(e) {
 				for p, v := range snapshots {
-					r.reject(p, v.Local, v.Hash, e, true)
+					r.reject(p, v.Local, v.hashString(), e, true)
 				}
 			} else {
 				record(e)
@@ -1364,7 +1430,7 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 				return me
 			}
 			v := snapshots[m.Path]
-			entries = append(entries, IndexEntry{Path: m.Path, Local: v.Local, Hash: indexHash(v.Hash), Version: row.Version, Directory: v.Directory, Size: v.Size, Mode: v.Mode})
+			entries = append(entries, IndexEntry{Path: m.Path, Local: v.Local, Hash: v.Hash, Version: row.Version, Directory: v.Directory, Size: v.Size, Mode: v.Mode})
 		}
 		if err := r.saveEntries(entries); err != nil {
 			return err
@@ -1374,33 +1440,20 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 		tickets = nil
 		return nil
 	}
-	const batchSealedLimit = 32 << 20
+	tombs := tombstoneReader{ctx: ctx, db: r.db}
+	defer tombs.close()
+	jobs := make([]replicaUploadJob, 0, len(paths))
 	for _, p := range paths {
 		v := local[p]
-		sealedSize := SealedSize(v.Size)
-		var batchBytes int64
-		for _, t := range tickets {
-			batchBytes += t.SealedSize
-		}
-		mutations := 1
-		if _, renaming := renames[p]; renaming {
-			mutations++
-		}
-		if len(batch) > 0 && (len(batch)+mutations > 16 || sealedSize > batchSealedLimit-batchBytes ||
-			time.Now().Add(time.Second).After(tickets[0].Expires)) {
-			if e = flush(); e != nil {
-				return checked, e
-			}
-			batchBytes = 0
-		}
 		r.mu.Lock()
 		rej, blocked := r.rejected[p]
 		r.mu.Unlock()
-		if blocked && rej.Hash == v.Hash && r.now().Before(rej.RetryAt) {
+		hash := v.hashString()
+		if blocked && rej.Hash == hash && r.now().Before(rej.RetryAt) {
 			continue
 		}
 		if !r.writable {
-			r.reject(p, v.Local, v.Hash, ErrDenied, true)
+			r.reject(p, v.Local, hash, ErrDenied, true)
 			continue
 		}
 		if v.Directory {
@@ -1409,147 +1462,145 @@ func (r *Replica) sync(ctx context.Context, background, required bool, work loca
 				continue
 			}
 		}
-		base := r.index[p].Version
 		pid, _ := r.crypto.pathID(p)
-		base = max(base, r.tombstones[pid])
-		if pending, ok := r.quarantine[pid]; ok {
-			base = max(base, pending.Version)
+		base, e := r.uploadBase(p, pid, &tombs)
+		if e != nil {
+			return checked, e
 		}
-		renameDelete := []Mutation{}
+		var renameDelete []Mutation
 		if old, ok := renames[p]; ok {
 			i := r.index[old]
 			oldpid, _ := r.crypto.pathID(old)
-			renameDelete = append(renameDelete, Mutation{PathID: oldpid, BaseVersion: i.Version, Deleted: true})
+			renameDelete = []Mutation{{PathID: oldpid, BaseVersion: i.Version, Deleted: true}}
 		}
-		metadata := FileMetadata{Path: p, BlobID: strings.Repeat("0", 32), Size: v.Size, Mode: v.Mode, Directory: v.Directory, Hash: v.Hash}
+		sealedSize := SealedSize(v.Size)
+		metadata := FileMetadata{Path: p, BlobID: strings.Repeat("0", 32), Size: v.Size, Mode: v.Mode, Directory: v.Directory, Hash: hash}
 		metadataBytes, e := sealedMetadataSize(metadata)
 		if e != nil {
 			return checked, e
 		}
 		request := UploadRequest{SessionID: r.session, PathID: pid, BaseVersion: base, SealedSize: sealedSize, MetadataBytes: metadataBytes}
-		t, reused := r.takePending(ctx, p, request, v.Hash)
-		e = nil
-		if !reused {
-			t, e = r.client.Reserve(ctx, r.folder, request)
-		}
-
-		if e != nil {
-			var l *LimitError
-			if errors.As(e, &l) || errors.Is(e, ErrQuota) {
-				r.reject(p, v.Local, v.Hash, e, true)
-				continue
+		jobs = append(jobs, replicaUploadJob{
+			p:            p,
+			v:            v,
+			pid:          pid,
+			base:         base,
+			metadata:     metadata,
+			request:      request,
+			renameDelete: renameDelete,
+		})
+	}
+	if len(jobs) > 0 {
+		committer := newUploadCommitter(commitBatchLimit, time.Now, func(items []replicaBatchItem) error {
+			batch = make([]Mutation, 0, len(items))
+			snapshots = make(map[string]LocalFile, len(items))
+			tickets = make([]Ticket, 0, len(items))
+			for _, item := range items {
+				batch = append(batch, item.mutation)
+				batch = append(batch, item.renameDelete...)
+				snapshots[item.path] = item.file
+				tickets = append(tickets, item.ticket)
 			}
-			if errors.Is(e, ErrBusy) {
-				touched = true
-				continue
-			}
-			if errors.Is(e, ErrConflict) {
-				touched = true
-				if ae := r.awaitWinner(p); ae != nil {
-					return checked, ae
+			err := flush()
+			if err != nil {
+				for _, t := range tickets {
+					_ = r.client.CancelUpload(context.WithoutCancel(ctx), r.folder, t.ID)
 				}
-				if !v.Directory {
-					if _, e = r.preserve(v.Local); e != nil {
-						return checked, e
+				batch = nil
+				snapshots = map[string]LocalFile{}
+				tickets = nil
+			}
+			return err
+		})
+		handleUpload := func(res replicaUploadResult, release func()) error {
+			job := res.job
+			p, v := job.p, job.v
+			switch res.stage {
+			case uploadStageReserve:
+				if release != nil {
+					release()
+				}
+				var l *LimitError
+				if errors.As(res.err, &l) || errors.Is(res.err, ErrQuota) {
+					r.reject(p, v.Local, job.metadata.Hash, res.err, true)
+					return nil
+				}
+				if errors.Is(res.err, ErrBusy) {
+					touched = true
+					return nil
+				}
+				if errors.Is(res.err, ErrConflict) {
+					touched = true
+					if ae := r.awaitWinner(p); ae != nil {
+						return ae
 					}
-				}
-				continue
-			}
-			record(e)
-			continue
-		}
-		// Stream a verified handle; commit only when its streamed hash still matches the scan.
-		var src io.ReadCloser = io.NopCloser(strings.NewReader(""))
-		if !v.Directory {
-			if e = r.safe(v.Local); e == nil {
-				var before os.FileInfo
-				before, e = r.root.Lstat(v.Local)
-				if e == nil && !before.Mode().IsRegular() {
-					e = fmt.Errorf("unsupported local entry: %s", v.Local)
-				}
-				if e == nil {
-					var file *os.File
-					file, e = openLocal(r.root, v.Local)
-					if e == nil {
-						var opened os.FileInfo
-						opened, e = file.Stat()
-						if e == nil && (!os.SameFile(before, opened) || opened.Size() < v.Size) {
-							e = ErrBusy
-						}
-						if e != nil {
-							file.Close()
-						} else {
-							src = file
+					if !v.Directory {
+						if _, pe := r.preserve(v.Local); pe != nil {
+							return pe
 						}
 					}
+					return nil
 				}
+				record(res.err)
+				return nil
+			case uploadStageOpen:
+				if release != nil {
+					release()
+				}
+				_ = r.client.CancelUpload(ctx, r.folder, res.ticket.ID)
+				// A transient open failure (too many open files, an I/O error)
+				// retries by path; any other waits for the file to change.
+				r.reject(p, v.Local, job.metadata.Hash, res.err, transientFSError(res.err))
+				record(res.err)
+				return nil
+			case uploadStageTransfer:
+				if release != nil {
+					release()
+				}
+				if !r.keepPending(p, job.request, v.Hash, res.ticket, res.err) {
+					_ = r.client.CancelUpload(ctx, r.folder, res.ticket.ID)
+				}
+				var pe *os.PathError
+				if isTransferError(res.err) || errors.As(res.err, &pe) {
+					r.reject(p, v.Local, job.metadata.Hash, res.err, true)
+				}
+				record(res.err)
+				return nil
+			case uploadStageSealMeta:
+				if release != nil {
+					release()
+				}
+				_ = r.client.CancelUpload(ctx, r.folder, res.ticket.ID)
+				return res.err
+			default:
+				r.mu.Lock()
+				delete(r.rejected, p)
+				r.mu.Unlock()
+				item := replicaBatchItem{
+					path:         p,
+					file:         v,
+					ticket:       res.ticket,
+					mutation:     Mutation{PathID: job.pid, BaseVersion: job.base, TicketID: res.ticket.ID, Metadata: res.sealedMeta},
+					renameDelete: job.renameDelete,
+				}
+				if err := committer.add(item, 1+len(job.renameDelete), res.ticket.SealedSize, res.ticket.Expires, release); err != nil {
+					_ = r.client.CancelUpload(context.WithoutCancel(ctx), r.folder, res.ticket.ID)
+					return err
+				}
+				return nil
 			}
 		}
-		if e != nil {
-			src.Close()
-			_ = r.client.CancelUpload(ctx, r.folder, t.ID)
-			// A transient open failure (too many open files, an I/O error)
-			// retries by path; any other waits for the file to change.
-			r.reject(p, v.Local, v.Hash, e, transientFSError(e))
-			record(e)
-			continue
-		}
-		h := blake3.New()
-		pr, pw := io.Pipe()
-		sealedDone := make(chan error, 1)
-		go func() {
-			e := SealContent(pw, io.TeeReader(io.LimitReader(&contextReader{ctx, src}, v.Size), h), r.crypto.key, r.folder, t.BlobID, pid)
-			_ = pw.CloseWithError(e)
-			sealedDone <- e
-		}()
-		e = r.client.Upload(ctx, r.folder, t, pr)
-		_ = pr.CloseWithError(e)
-		se := <-sealedDone
-		src.Close()
-		if e == nil {
-			e = se
-		}
-		if e == nil && !v.Directory && fmt.Sprintf("%x", h.Sum(nil)) != v.Hash {
-			e = ErrBusy
-		}
-		if e != nil {
-			if !r.keepPending(p, request, v.Hash, t, e) {
-				_ = r.client.CancelUpload(ctx, r.folder, t.ID)
-			}
-			var pe *os.PathError
-			if isTransferError(e) || errors.As(e, &pe) {
-				r.reject(p, v.Local, v.Hash, e, true)
-			}
-			record(e)
-			continue
-		}
-		metadata.BlobID = t.BlobID
-		sealed, e := r.crypto.sealMetadata(pid, metadata)
-		if e != nil {
+		if e = r.runUploads(ctx, jobs, committer, handleUpload, record); e != nil {
 			return checked, e
 		}
-		batch = append(batch, Mutation{PathID: pid, BaseVersion: base, TicketID: t.ID, Metadata: sealed})
-		batch = append(batch, renameDelete...)
-		snapshots[p] = v
-		tickets = append(tickets, t)
-		r.mu.Lock()
-		delete(r.rejected, p)
-		r.mu.Unlock()
-		if len(batch) >= 16 || batchBytes+t.SealedSize >= batchSealedLimit {
-			if e = flush(); e != nil {
-				return checked, e
-			}
-		}
-	}
-	if e = flush(); e != nil {
-		return checked, e
 	}
 	// Missing tracked files become CAS tombstones. A failed delete restores the winner on pull.
 	deleted := []string{}
+	rejectedHashes := r.rejectedHashes()
 	for p, v := range changes.entries(r) {
 		r.compared++
 		if _, ok := local[p]; !ok && !partial && !v.Deleted && !v.Awaiting && !heldDeletes[p] && !r.localBlocked(p) && deleteErr == nil {
-			if !r.writable || r.patterns().ignore(v.Local, v.Directory) || r.rejectedSameHash(v.hashString()) {
+			if !r.writable || r.patterns().ignore(v.Local, v.Directory) || (!v.Directory && rejectedHashes[v.Hash]) {
 				continue
 			}
 			deleted = append(deleted, p)
@@ -1675,7 +1726,7 @@ func (r *Replica) localDone(local map[string]LocalFile, paths, deletes []string)
 		rej, parked := r.rejected[p]
 		r.mu.Unlock()
 		// A local rejection waits for the file to change; a retry for its time.
-		if !parked || rej.Hash != v.Hash || rej.retry && !r.now().Before(rej.RetryAt) {
+		if !parked || rej.Hash != v.hashString() || rej.retry && !r.now().Before(rej.RetryAt) {
 			return false
 		}
 	}
@@ -1693,8 +1744,8 @@ func (r *Replica) pull(ctx context.Context, local map[string]LocalFile) error {
 	after := r.version
 	var snapshotErr error
 	if r.version == 0 {
-		if delta, metadata, ok := r.initialSnapshot(ctx); ok {
-			snapshotErr = r.pullDelta(ctx, local, delta, metadata)
+		if err, ok := r.pullSnapshot(ctx, local); ok {
+			snapshotErr = err
 			if snapshotErr == nil {
 				after = r.version
 			} else {
@@ -1702,33 +1753,64 @@ func (r *Replica) pull(ctx context.Context, local map[string]LocalFile) error {
 			}
 		}
 	}
-	delta, e := r.client.Changes(ctx, r.folder, after)
-	if e != nil {
-		return e
+	stream := newPullStream(r, local)
+	if pager, ok := r.client.(changesPageClient); ok {
+		if e := pager.ChangesPages(ctx, r.folder, after, func(d Delta) error {
+			return stream.page(ctx, d, nil)
+		}); e != nil {
+			return e
+		}
+	} else {
+		delta, e := r.client.Changes(ctx, r.folder, after)
+		if e != nil {
+			return e
+		}
+		if e = stream.page(ctx, delta, nil); e != nil {
+			return e
+		}
 	}
-	if e = r.pullDelta(ctx, local, delta, nil); e != nil {
-		return e
+	if stream.firstError != nil {
+		return stream.firstError
 	}
 	return snapshotErr
 }
 func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, delta Delta, snapshotMetadata map[string]FileMetadata) error {
+	stream := newPullStream(r, local)
+	if e := stream.page(ctx, delta, snapshotMetadata); e != nil {
+		return e
+	}
+	return stream.firstError
+}
+func (s *pullStream) page(ctx context.Context, delta Delta, snapshotMetadata map[string]FileMetadata) error {
+	r := s.r
+	lastPage := delta.Next == ""
+	if !lastPage {
+		s.multiPage = true
+	}
+	if !s.started {
+		s.started = true
+		if r.opts.OnDemand && r.version == 0 && (!lastPage || len(r.remoteOnlyPaths) > 0) {
+			s.deferOnDemand = true
+		}
+	}
+	snapshotOnly := snapshotMetadata != nil && len(delta.Rows) == len(snapshotMetadata)
 	var snapshotVersions map[string]uint64
-	if snapshotMetadata != nil {
+	if snapshotMetadata != nil && !snapshotOnly {
 		snapshotVersions = make(map[string]uint64, len(delta.Rows))
 		for _, row := range delta.Rows {
 			snapshotVersions[row.PathID] = row.Version
 		}
 	}
-	var firstError error
 	var e error
 	affected := map[string]bool{}
 	if delta.Full {
-		for _, set := range []map[string]Row{r.retryRows, r.ignoredRows, r.quarantine} {
-			for pid := range set {
-				affected[pid] = true
-			}
+		if !s.fullStarted {
+			s.startFull()
 		}
-		if err := r.reconcileFull(&delta); err != nil {
+		s.observeFull(delta.Rows)
+	}
+	if lastPage && s.fullStarted {
+		if err := s.finishFull(&delta, affected); err != nil {
 			return fmt.Errorf("%w: %w", errPullIndex, err)
 		}
 	}
@@ -1736,34 +1818,60 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 		if old, ok := r.quarantine[row.PathID]; ok && old.Version != row.Version {
 			delete(r.quarantine, row.PathID)
 		}
-	}
-	for pid, row := range r.retryRows {
-		if r.now().Before(r.retryAt[pid]) || !pullRetries(row) {
-			continue
+		if old, ok := r.retryRows[row.PathID]; ok && row.Version > old.Version {
+			r.dropRetry(row.PathID)
+			affected[row.PathID] = true
 		}
-		delta.Rows = append(delta.Rows, row)
+		if old, ok := r.ignoredRows[row.PathID]; ok && row.Version > old.Version {
+			delete(r.ignoredRows, row.PathID)
+			affected[row.PathID] = true
+		}
 	}
-	r.patterns()
-	if r.ignoredChanged {
-		r.ignoredChanged = false
-		for pid, row := range r.ignoredRows {
+	if lastPage {
+		for pid, row := range r.retryRows {
+			if r.now().Before(r.retryAt[pid]) || !pullRetries(row) {
+				continue
+			}
+			if s.tried[pid] && !r.retryNotes[pid].dependent {
+				continue
+			}
 			delta.Rows = append(delta.Rows, row)
-			delete(r.ignoredRows, pid)
+		}
+		r.patterns()
+		if r.ignoredChanged {
+			r.ignoredChanged = false
+			for pid, row := range r.ignoredRows {
+				delta.Rows = append(delta.Rows, row)
+				delete(r.ignoredRows, pid)
+				affected[pid] = true
+			}
 		}
 	}
-	if len(delta.Rows) == 0 && !delta.Full {
+	pruneHorizon := lastPage && (delta.Horizon > r.horizon || s.fullStarted && delta.Horizon > 0)
+	if len(delta.Rows) == 0 && !delta.Full && !s.multiPage && !pruneHorizon {
 		return nil
 	}
-	latest := map[string]Row{}
-	for _, row := range delta.Rows {
-		old, ok := latest[row.PathID]
-		if !ok || row.Version > old.Version {
-			latest[row.PathID] = row
+	if snapshotOnly && len(delta.Rows) != len(snapshotMetadata) {
+		snapshotOnly = false
+		snapshotVersions = make(map[string]uint64, len(delta.Rows))
+		for _, row := range delta.Rows {
+			if _, ok := snapshotMetadata[row.PathID]; ok {
+				snapshotVersions[row.PathID] = row.Version
+			}
 		}
 	}
-	delta.Rows = nil
-	for _, row := range latest {
-		delta.Rows = append(delta.Rows, row)
+	if !snapshotOnly {
+		latest := map[string]Row{}
+		for _, row := range delta.Rows {
+			old, ok := latest[row.PathID]
+			if !ok || row.Version > old.Version {
+				latest[row.PathID] = row
+			}
+		}
+		delta.Rows = nil
+		for _, row := range latest {
+			delta.Rows = append(delta.Rows, row)
+		}
 	}
 	var down int64
 	for _, row := range delta.Rows {
@@ -1773,65 +1881,72 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 	r.status.PendingDownBytes = down
 	r.mu.Unlock()
 	// Materialize directory markers before children, including rows in the same batch.
-	metadata := map[string]FileMetadata{}
-	for _, row := range delta.Rows {
-		if !row.Deleted {
-			if m, ok := snapshotMetadata[row.PathID]; ok && snapshotVersions[row.PathID] == row.Version {
+	var metadata map[string]FileMetadata
+	if snapshotOnly {
+		metadata = snapshotMetadata
+		snapshotMetadata = nil
+	} else {
+		metadata = map[string]FileMetadata{}
+		for _, row := range delta.Rows {
+			if !row.Deleted {
+				if m, ok := snapshotMetadata[row.PathID]; ok && snapshotVersions[row.PathID] == row.Version {
+					metadata[row.PathID] = m
+					continue
+				}
+				if old, ok := r.quarantine[row.PathID]; ok && old.Version == row.Version {
+					continue
+				}
+				m, me := r.openMetadata(row)
+				if me != nil {
+					r.quarantine[row.PathID] = row
+					r.addError(fmt.Errorf("remote %s: %w", row.PathID, me))
+					s.recordError(me)
+					continue
+				}
 				metadata[row.PathID] = m
+			}
+		}
+		snapshotMetadata = nil
+		snapshotVersions = nil
+	}
+	{
+		var newPIDs []string
+		total := 0
+		for pid, m := range metadata {
+			if old, ok := r.index[m.Path]; ok {
+				m.Path = old.Path
+				metadata[pid] = m
 				continue
 			}
-			if old, ok := r.quarantine[row.PathID]; ok && old.Version == row.Version {
-				continue
+			if newPIDs == nil {
+				newPIDs = make([]string, 0, len(metadata))
 			}
-			m, me := r.openMetadata(row)
-			if me != nil {
-				r.quarantine[row.PathID] = row
-				r.addError(fmt.Errorf("remote %s: %w", row.PathID, me))
-				if firstError == nil {
-					firstError = me
-				}
-				continue
+			newPIDs = append(newPIDs, pid)
+			total += len(m.Path)
+		}
+		if len(newPIDs) > 0 {
+			var pathSlab strings.Builder
+			pathSlab.Grow(total)
+			for _, pid := range newPIDs {
+				pathSlab.WriteString(metadata[pid].Path)
 			}
-			metadata[row.PathID] = m
+			packed := pathSlab.String()
+			off := 0
+			for _, pid := range newPIDs {
+				m := metadata[pid]
+				n := len(m.Path)
+				m.Path = packed[off : off+n]
+				off += n
+				metadata[pid] = m
+			}
 		}
 	}
-	r.planPlaceholders(metadata)
+	if s.deferOnDemand {
+		r.planDeferredPlaceholders(metadata)
+	} else {
+		r.planPlaceholders(metadata)
+	}
 	defer func() { r.remotePlan = nil }()
-	// Path-bound ciphertext needs a new upload for a rename, but a peer can
-	// move its verified plaintext instead of downloading the same bytes again.
-	moved := map[string]bool{}
-	sources := map[string][]Row{}
-	for _, row := range delta.Rows {
-		if row.Deleted {
-			if p, ok := r.byID[indexHash(row.PathID)]; ok {
-				i := r.index[p]
-				if !i.Deleted && !i.Directory && !r.patterns().ignore(i.Local, false) {
-					sources[i.hashString()] = append(sources[i.hashString()], row)
-				}
-			}
-		}
-	}
-	for _, row := range delta.Rows {
-		m, ok := metadata[row.PathID]
-		if !ok || m.Directory {
-			continue
-		}
-		for len(sources[m.Hash]) > 0 {
-			list := sources[m.Hash]
-			old := list[len(list)-1]
-			sources[m.Hash] = list[:len(list)-1]
-			if old.Version != row.Version {
-				continue
-			}
-			i := r.index[r.byID[indexHash(old.PathID)]]
-			if e = r.moveRemote(row, m, i); e != nil {
-				continue
-			}
-			moved[old.PathID] = true
-			moved[row.PathID] = true
-			break
-		}
-	}
 	sort.SliceStable(delta.Rows, func(i, j int) bool {
 		a, b := delta.Rows[i], delta.Rows[j]
 		if a.Deleted != b.Deleted {
@@ -1853,6 +1968,48 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 	batch := newPullIndexBatch(r, ctx)
 	r.pullIndex = batch
 	defer func() { r.pullIndex = nil; batch.discard() }()
+	// Path-bound ciphertext needs a new upload for a rename, but a peer can
+	// move its verified plaintext instead of downloading the same bytes again.
+	moved := map[string]bool{}
+	sources := map[[32]byte][]Row{}
+	for _, row := range delta.Rows {
+		if row.Deleted {
+			if p, ok := r.byID[indexHash(row.PathID)]; ok {
+				i := r.index[p]
+				if !i.Deleted && !i.Directory && !r.patterns().ignore(i.Local, false) {
+					sources[i.Hash] = append(sources[i.Hash], row)
+				}
+			}
+		}
+	}
+	for _, row := range delta.Rows {
+		m, ok := metadata[row.PathID]
+		if len(sources) == 0 || !ok || m.Directory || m.Hash == "" {
+			continue
+		}
+		hash, err := parseHash(m.Hash)
+		if err != nil {
+			continue
+		}
+		for len(sources[hash]) > 0 {
+			list := sources[hash]
+			old := list[len(list)-1]
+			sources[hash] = list[:len(list)-1]
+			if old.Version != row.Version {
+				continue
+			}
+			i := r.index[r.byID[indexHash(old.PathID)]]
+			if e = r.moveRemote(row, m, hash, i); e != nil {
+				if batch.err != nil {
+					return batch.err
+				}
+				continue
+			}
+			moved[old.PathID] = true
+			moved[row.PathID] = true
+			break
+		}
+	}
 	for p := range r.collapsed {
 		if p == "." {
 			continue
@@ -1865,7 +2022,7 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 			return e
 		}
 	}
-	pending := append([]Row(nil), delta.Rows...)
+	pending := delta.Rows
 	applied := false
 	defer func() { cleanupDownloads(r.prefetched); r.prefetched = nil }()
 	windowRemaining := 0
@@ -1928,111 +2085,142 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 				r.quarantine[row.PathID] = row
 			} else {
 				r.retryLater(row, e)
+				if s.tried == nil {
+					s.tried = map[string]bool{}
+				}
+				s.tried[row.PathID] = true
 			}
 			// A directory waits for its children's own rows; its note says so.
 			if errors.Is(e, errDirectoryPending) {
 				continue
 			}
 			r.addError(fmt.Errorf("remote %s: %w", row.PathID, e))
-			if firstError == nil {
-				firstError = e
-			}
+			s.recordError(e)
 			continue
 		}
 	}
+	metadata = nil
+	pending = nil
+	trackPending := r.hasPendingDB || len(r.quarantine) > 0 || len(r.ignoredRows) > 0 || len(r.retryRows) > 0
+	for _, row := range delta.Rows {
+		if trackPending {
+			affected[row.PathID] = true
+		}
+		if row.Deleted && row.Version > 0 {
+			s.tombs = append(s.tombs, row.PathID, row.Version)
+		}
+	}
+	delta.Rows = nil
 	if applied {
 		r.retryDependents()
 	}
-	if e = r.refreshGuides(); e != nil {
-		return fmt.Errorf("%w: %w", errPullIndex, e)
+	if lastPage {
+		if s.deferOnDemand {
+			if e = s.materializeInitialPlaceholders(ctx, batch, affected); e != nil {
+				return e
+			}
+		}
+		if e = r.refreshGuides(); e != nil {
+			return fmt.Errorf("%w: %w", errPullIndex, e)
+		}
 	}
 	if e = batch.flush(); e != nil {
 		return e
 	}
 	r.pullIndex = nil
+	if pruneHorizon {
+		if e = r.pruneHorizon(delta.Horizon); e != nil {
+			return fmt.Errorf("%w: %w", errPullIndex, e)
+		}
+	}
+	if !lastPage && len(affected) == 0 && len(s.tombs) < 2*2048 {
+		return nil
+	}
 	// Persist retry rows before advancing the cursor, including locally ignored rows.
 	stateTx, se := r.db.Begin()
 	if se != nil {
 		return se
 	}
 	defer stateTx.Rollback()
-	for _, row := range delta.Rows {
-		affected[row.PathID] = true
-	}
-	pendingIDs := make([]any, 0, len(affected))
-	for pid := range affected {
-		pendingIDs = append(pendingIDs, pid)
-	}
-	if e = execIn(ctx, stateTx, "DELETE FROM pending WHERE id IN (", pendingIDs); e != nil {
-		return e
-	}
-	for pid := range affected {
-		for kind, set := range map[string]map[string]Row{"quarantine": r.quarantine, "ignored": r.ignoredRows, "retry": r.retryRows} {
-			if row, ok := set[pid]; ok {
-				saved := pendingRow{Row: row, Kind: kind, RetryAt: r.retryAt[pid]}
-				if n, ok := r.retryNotes[pid]; ok && kind == "retry" && n.Version == row.Version {
-					saved.Failures, saved.Reason = n.Failures, n.Reason
-				}
-				b, me := json.Marshal(saved)
-				if me != nil {
-					return me
-				}
-				if _, me = stateTx.Exec("INSERT OR REPLACE INTO pending(id,data) VALUES(?,?)", pid, b); me != nil {
-					return me
+	if len(affected) > 0 {
+		pendingIDs := make([]any, 0, len(affected))
+		for pid := range affected {
+			pendingIDs = append(pendingIDs, pid)
+		}
+		if e = execIn(ctx, stateTx, "DELETE FROM pending WHERE id IN (", pendingIDs); e != nil {
+			return e
+		}
+		for pid := range affected {
+			for kind, set := range map[string]map[string]Row{"quarantine": r.quarantine, "ignored": r.ignoredRows, "retry": r.retryRows} {
+				if row, ok := set[pid]; ok {
+					saved := pendingRow{Row: row, Kind: kind, RetryAt: r.retryAt[pid]}
+					if n, ok := r.retryNotes[pid]; ok && kind == "retry" && n.Version == row.Version {
+						saved.Failures, saved.Reason = n.Failures, n.Reason
+					}
+					b, me := json.Marshal(saved)
+					if me != nil {
+						return me
+					}
+					if _, me = stateTx.Exec("INSERT OR REPLACE INTO pending(id,data) VALUES(?,?)", pid, b); me != nil {
+						return me
+					}
+					r.hasPendingDB = true
 				}
 			}
 		}
 	}
-	// Persist only this pull's tombstones, in bounded SQL batches. Rewriting the
-	// complete cache on idle pulls makes a compactable large folder quadratic.
-	tombs := []any{}
-	flushTombs := func() error {
-		if len(tombs) == 0 {
-			return nil
-		}
-		q := "INSERT INTO tombstones(id,version) VALUES " + strings.TrimSuffix(strings.Repeat("(?,?),", len(tombs)/2), ",") + " ON CONFLICT(id) DO UPDATE SET version=excluded.version WHERE version!=excluded.version"
-		_, e := stateTx.Exec(q, tombs...)
-		tombs = tombs[:0]
-		return e
-	}
-	for _, row := range delta.Rows {
-		if row.Deleted {
-			tombs = append(tombs, row.PathID, r.tombstones[row.PathID])
-			if len(tombs) == 256 {
-				if e = flushTombs(); e != nil {
-					return e
-				}
+	// Coalesce short pages of deletes. Until the final page commits the cursor,
+	// an interrupted pull replays these rows from the authority.
+	if lastPage || len(s.tombs) >= 2*2048 {
+		for args := range slices.Chunk(s.tombs, 256) {
+			q := "INSERT INTO tombstones(id,version) VALUES " + strings.TrimSuffix(strings.Repeat("(?,?),", len(args)/2), ",") + " ON CONFLICT(id) DO UPDATE SET version=excluded.version WHERE excluded.version>tombstones.version"
+			if _, e = stateTx.Exec(q, args...); e != nil {
+				return e
 			}
 		}
+		s.tombs = nil
 	}
-	if e = flushTombs(); e != nil {
-		return e
-	}
-	if _, e = stateTx.Exec("INSERT OR REPLACE INTO config(key,value) VALUES('ignore',?)", r.ignoreFingerprint); e != nil {
-		return e
-	}
-	collapsed, ce := json.Marshal(r.collapsed)
-	if ce != nil {
-		return ce
-	}
-	if _, e = stateTx.Exec("INSERT INTO config(key,value) VALUES('collapsed',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", string(collapsed)); e != nil {
-		return e
-	}
-	if _, e = stateTx.Exec("INSERT INTO config(key,value) VALUES('version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", delta.Version); e != nil {
-		return e
+	if lastPage {
+		if delta.Horizon > r.horizon {
+			if _, e = stateTx.Exec("DELETE FROM tombstones WHERE version <= ?", delta.Horizon); e != nil {
+				return e
+			}
+			if e = storeHorizon(stateTx, delta.Horizon); e != nil {
+				return e
+			}
+		}
+		if _, e = stateTx.Exec("INSERT OR REPLACE INTO config(key,value) VALUES('ignore',?)", r.ignoreFingerprint); e != nil {
+			return e
+		}
+		collapsed, ce := json.Marshal(r.collapsed)
+		if ce != nil {
+			return ce
+		}
+		if _, e = stateTx.Exec("INSERT INTO config(key,value) VALUES('collapsed',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", string(collapsed)); e != nil {
+			return e
+		}
+		if _, e = stateTx.Exec("INSERT INTO config(key,value) VALUES('version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", delta.Version); e != nil {
+			return e
+		}
 	}
 	if e = stateTx.Commit(); e != nil {
 		return e
 	}
+	if !lastPage {
+		return nil
+	}
 	r.version = delta.Version
+	if delta.Horizon > r.horizon {
+		r.horizon = delta.Horizon
+	}
 	r.mu.Lock()
 	r.status.Version = r.version
 	r.status.Quarantined = r.quarantinedStatus()
 	r.status.LastSync = time.Now()
 	// Without a whole scan's files, what waits to upload is the last scan's.
-	if local != nil {
+	if s.local != nil {
 		remaining := int64(0)
-		for p, v := range local {
+		for p, v := range s.local {
 			if i, ok := r.index[p]; !ok || !sameFile(v, i) {
 				if _, e := r.root.Lstat(v.Local); e == nil {
 					remaining += SealedSize(v.Size)
@@ -2043,7 +2231,7 @@ func (r *Replica) pullDelta(ctx context.Context, local map[string]LocalFile, del
 	}
 	r.status.PendingDownBytes = 0
 	r.mu.Unlock()
-	return firstError
+	return nil
 }
 
 // reject keeps a local file from uploading until RetryAt. retry says only
@@ -2059,9 +2247,6 @@ func (r *Replica) reject(p, local, h string, e error, retry bool) {
 // out, and the pass leaves the tree to a scan. The caller holds syncMu.
 func (r *Replica) inspectRejections() (map[string]LocalFile, int) {
 	out := map[string]LocalFile{}
-	r.mu.Lock()
-	prior := r.scanHashes
-	r.mu.Unlock()
 	due := r.dueRejections()
 	for p, local := range due {
 		if r.localBlocked(p) {
@@ -2069,9 +2254,24 @@ func (r *Replica) inspectRejections() (map[string]LocalFile, int) {
 		}
 		// Directories too: a read-only or quota refusal parks a folder's
 		// creation like a file's upload.
-		v, e := r.inspectScan(p, local, prior, map[string]scanHash{})
+		if r.safe(local) != nil {
+			continue
+		}
+		before, e := r.root.Lstat(local)
+		if e != nil {
+			continue
+		}
+		v, sig, settled, e := r.inspectStat(r.root, local, p, local, before)
 		if e == nil && !r.patterns().ignore(local, v.Directory) {
 			out[p] = v
+			if settled && !v.Directory {
+				if i, ok := r.index[p]; !ok || !sameFile(v, i) {
+					if r.pendingHashes == nil {
+						r.pendingHashes = map[string]pendingHash{}
+					}
+					r.pendingHashes[local] = pendingHash{sig: sig, hash: v.Hash}
+				}
+			}
 		}
 	}
 	return out, len(due)
@@ -2107,9 +2307,7 @@ func (r *Replica) preserve(local string) (string, error) {
 	if e := r.syncParent(name); e != nil {
 		return "", e
 	}
-	r.mu.Lock()
-	r.status.Conflicts = append(r.status.Conflicts, name)
-	r.mu.Unlock()
+	r.addConflict(name)
 	return name, nil
 }
 func (r *Replica) syncParent(p string) error {
@@ -2136,15 +2334,15 @@ func (r *Replica) localPath(p, pid string) string {
 		desired := path.Join(candidate, part)
 		isParent := n < len(parts)-1
 		collision := func(c string) bool {
-			if other, ok := r.byLocal[c]; ok && other != remote && !r.index[other].Deleted {
+			if other, ok := r.pathByLocal(c); ok && other != remote && !r.index[other].Deleted {
 				return true
 			}
-			if other, ok := r.byFold[foldPath(c)]; ok && other != remote && !r.index[other].Deleted {
+			if other, ok := r.foldedPath(foldPath(c)); ok && other != remote && !r.index[other].Deleted {
 				return true
 			}
 			var info os.FileInfo
 			var e error
-			if r.pullIndex != nil && r.opts.OnDemand {
+			if r.pullIndex != nil {
 				info, e = r.pullIndex.lookup(c)
 			} else {
 				info, e = r.root.Lstat(c)
@@ -2206,10 +2404,8 @@ func (r *Replica) apply(ctx context.Context, row Row, m FileMetadata) (err error
 		if known && i.RemoteOnly {
 			i.Deleted = true
 			i.Version = row.Version
-			r.tombstones[row.PathID] = max(r.tombstones[row.PathID], row.Version)
 			return r.save(i)
 		}
-		r.tombstones[row.PathID] = max(r.tombstones[row.PathID], row.Version)
 		if !known && len(row.Metadata) > 0 {
 			m, e := r.openMetadata(row)
 			if e != nil {
@@ -2229,10 +2425,10 @@ func (r *Replica) apply(ctx context.Context, row Row, m FileMetadata) (err error
 			}
 			v, err := r.inspect(p, p)
 			if i.Placeholder && r.placeholderAt(i, p) {
-				v = LocalFile{Path: p, Local: p, Hash: i.hashString(), Size: i.Size, Mode: i.Mode}
+				v = LocalFile{Path: p, Local: p, Hash: i.Hash, Size: i.Size, Mode: i.Mode}
 				err = nil
 			}
-			if err == nil && (v.Hash != m.Hash || r.adoption) {
+			if err == nil && (v.hashString() != m.Hash || r.adoption) {
 				i.Deleted = true
 				i.Version = row.Version
 				return r.save(i)
@@ -2294,12 +2490,19 @@ func (r *Replica) apply(ctx context.Context, row Row, m FileMetadata) (err error
 					// Wait for children whose own rows may still delete them. Past
 					// directoryWaits failing passes, children that are live and not
 					// waiting on a remote delete keep the directory, untracked.
-					settled := r.retryNotes[row.PathID].Failures >= directoryWaits
-					for child, entry := range r.index {
-						if child != p && strings.HasPrefix(entry.Local, i.Local+"/") && !entry.Deleted {
-							pid, _ := r.crypto.pathID(child)
-							if pending, ok := r.retryRows[pid]; !settled || ok && pending.Deleted {
-								return errDirectoryPending
+					if r.dirLocalLiveBelow(i.Local) > 0 {
+						if r.retryNotes[row.PathID].Failures < directoryWaits {
+							return errDirectoryPending
+						}
+						prefix := i.Local + "/"
+						for pid, pending := range r.retryRows {
+							if !pending.Deleted {
+								continue
+							}
+							if child, ok := r.byID[indexHash(pid)]; ok && child != p {
+								if entry := r.index[child]; !entry.Deleted && strings.HasPrefix(entry.Local, prefix) {
+									return errDirectoryPending
+								}
 							}
 						}
 					}
@@ -2326,8 +2529,9 @@ func (r *Replica) apply(ctx context.Context, row Row, m FileMetadata) (err error
 		return r.save(i)
 	}
 	var e error
+	var hash [32]byte
 	if !m.Directory {
-		if _, e = parseHash(m.Hash); e != nil || m.Hash == "" {
+		if hash, e = parseHash(m.Hash); e != nil || m.Hash == "" {
 			return ErrIntegrity
 		}
 	}
@@ -2338,7 +2542,7 @@ func (r *Replica) apply(ctx context.Context, row Row, m FileMetadata) (err error
 		}
 	}
 	for parent := p; parent != "."; parent = path.Dir(parent) {
-		if old, ok := r.byFold[foldPath(parent)]; ok && old != parent {
+		if old, ok := r.foldedPath(foldPath(parent)); ok && old != parent {
 			pid, _ := r.crypto.pathID(old)
 			if pending, ok := r.retryRows[pid]; ok && pending.Deleted {
 				return ErrBusy
@@ -2346,7 +2550,7 @@ func (r *Replica) apply(ctx context.Context, row Row, m FileMetadata) (err error
 		}
 	}
 	if prior, ok := r.index[p]; ok && !prior.Deleted && prior.Local != p && !r.exactExists(prior.Local) && r.exactExists(p) {
-		if actual, err := r.inspect(p, p); err == nil && actual.Hash == prior.hashString() {
+		if actual, err := r.inspect(p, p); err == nil && actual.Directory == prior.Directory && actual.Hash == prior.Hash {
 			prior.Local = p
 			if err = r.save(prior); err != nil {
 				return err
@@ -2357,13 +2561,22 @@ func (r *Replica) apply(ctx context.Context, row Row, m FileMetadata) (err error
 	if _, e = NormalizePath(local); e != nil {
 		return e
 	}
-	if r.pullIndex != nil && r.opts.OnDemand {
-		info, se := r.pullIndex.lookup(local)
-		if se != nil && !errors.Is(se, os.ErrNotExist) {
-			return se
+	var fast os.FileInfo
+	fastErr := errors.New("none")
+	if r.pullIndex != nil {
+		fast, fastErr = r.pullIndex.lookup(local)
+		if fastErr != nil && !errors.Is(fastErr, os.ErrNotExist) {
+			return fastErr
 		}
-		if se == nil && info.Mode()&os.ModeSymlink != 0 {
-			return errLocalObstacle
+		if fastErr == nil {
+			if fast.Mode()&os.ModeSymlink != 0 {
+				return errLocalObstacle
+			}
+			if fast.IsDir() {
+				if e = r.safe(local); e != nil {
+					return e
+				}
+			}
 		}
 	} else if e = r.safe(local); e != nil {
 		return e
@@ -2389,33 +2602,34 @@ func (r *Replica) apply(ctx context.Context, row Row, m FileMetadata) (err error
 		r.ignoredRows[row.PathID] = row
 		return nil
 	}
-	var fast os.FileInfo
-	fastErr := errors.New("none")
-	if !m.Directory && r.pullIndex != nil {
-		fast, fastErr = r.pullIndex.lookup(local)
-	}
 	if !m.Directory && errors.Is(fastErr, os.ErrNotExist) {
 	} else if !m.Directory && !r.placeholderAt(i, local) {
-		if v, ve := r.inspect(p, local); ve == nil && !v.Directory && v.Hash == m.Hash && v.Size == m.Size {
-			if e = durableMkdirAll(r.root, path.Dir(local)); e != nil {
-				return e
+		canAdopt := fastErr != nil || (fast.Mode().IsRegular() && fast.Size() == m.Size)
+		if canAdopt && known && !i.Deleted && !i.Awaiting && !r.adoption && !i.Placeholder && i.Hash != hash {
+			canAdopt = false
+		}
+		if canAdopt {
+			if v, ve := r.inspect(p, local); ve == nil && !v.Directory && v.Hash == hash && v.Size == m.Size {
+				if e = durableMkdirAll(r.root, path.Dir(local)); e != nil {
+					return e
+				}
+				f, oe := openLocal(r.root, local)
+				if oe != nil {
+					return oe
+				}
+				e = applyMode(f, m.Mode, false, r.localMode(local, false))
+				if e == nil {
+					e = f.Sync()
+				}
+				f.Close()
+				if e != nil {
+					return e
+				}
+				if e = r.syncParent(local); e != nil {
+					return e
+				}
+				return r.save(r.stampFile(IndexEntry{Path: p, Local: local, Hash: hash, Version: row.Version, Size: m.Size, Mode: r.localMode(local, false)}))
 			}
-			f, oe := openLocal(r.root, local)
-			if oe != nil {
-				return oe
-			}
-			e = applyMode(f, m.Mode, false, r.localMode(local, false))
-			if e == nil {
-				e = f.Sync()
-			}
-			f.Close()
-			if e != nil {
-				return e
-			}
-			if e = r.syncParent(local); e != nil {
-				return e
-			}
-			return r.save(IndexEntry{Path: p, Local: local, Hash: indexHash(m.Hash), Version: row.Version, Size: m.Size, Mode: r.localMode(local, false)})
 		}
 	}
 	if !m.Directory && r.opts.OnDemand && (!known || i.Deleted || i.Placeholder) {
@@ -2431,53 +2645,21 @@ func (r *Replica) apply(ctx context.Context, row Row, m FileMetadata) (err error
 		if m.Size != 0 || m.Hash != "directory" {
 			return ErrIntegrity
 		}
-		if !r.opts.OnDemand {
-			stream, de := r.contentStream(ctx, row)
-			if de != nil {
-				return de
-			}
-			counter := &countWriter{Writer: io.Discard}
-			received := &countReader{Reader: stream}
-			de = OpenContent(counter, received, r.crypto.key, r.folder, row.BlobID, row.PathID)
-			stream.Close()
-			if de != nil {
-				return storedContentError(de, received.n, row.SealedSize)
-			}
-			if counter.n != 0 {
-				return ErrIntegrity
+		if fastErr != nil && !errors.Is(fastErr, os.ErrNotExist) || (fastErr == nil && !fast.IsDir()) {
+			if v, ve := r.inspect(p, local); ve == nil && !v.Directory {
+				if _, e = r.preserve(local); e != nil {
+					return e
+				}
 			}
 		}
-		if v, ve := r.inspect(p, local); ve == nil && !v.Directory {
-			if _, e = r.preserve(local); e != nil {
-				return e
-			}
-		}
-		if r.pullIndex != nil && r.opts.OnDemand {
-			d, de := r.pullIndex.directory(local)
-			if de != nil {
-				return de
-			}
-			if e = r.chmod(local, m.Mode, true); e != nil {
-				return e
-			}
-			return r.save(IndexEntry{Path: p, Local: local, Hash: indexHash("directory"), Version: row.Version, Directory: true, Mode: r.localMode(local, true), Dev: device(d.info), Inode: inodeOf(d.info)})
-		}
-		if e = durableMkdirAll(r.root, local); e != nil {
-			return e
+		d, de := r.pullIndex.directory(local)
+		if de != nil {
+			return de
 		}
 		if e = r.chmod(local, m.Mode, true); e != nil {
 			return e
 		}
-		opened, oe := r.root.Open(local)
-		if oe != nil {
-			return oe
-		}
-		e = opened.Sync()
-		opened.Close()
-		if e != nil {
-			return e
-		}
-		return r.save(IndexEntry{Path: p, Local: local, Hash: indexHash("directory"), Version: row.Version, Directory: true, Mode: r.localMode(local, true)})
+		return r.save(IndexEntry{Path: p, Local: local, Hash: indexHash("directory"), Version: row.Version, Directory: true, Mode: r.localMode(local, true), Dev: device(d.info), Inode: inodeOf(d.info)})
 	}
 	if e = durableMkdirAll(r.root, path.Dir(local)); e != nil {
 		return e
@@ -2485,8 +2667,14 @@ func (r *Replica) apply(ctx context.Context, row Row, m FileMetadata) (err error
 	if e = r.safe(local); e != nil {
 		return e
 	}
-	if _, ve := r.inspect(p, local); ve != nil && !errors.Is(ve, os.ErrNotExist) {
-		return ve
+	if info, le := r.root.Lstat(local); le != nil {
+		if !errors.Is(le, os.ErrNotExist) {
+			return le
+		}
+	} else if _, _, pe := r.inspectPlaceholder(p, local, info); pe != nil {
+		return pe
+	} else if !info.IsDir() && !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: unsupported entry %s", errLocalObstacle, local)
 	}
 	temp := path.Join(path.Dir(local), ".drivesync-tmp-"+randomID())
 	f, e := r.root.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -2506,7 +2694,7 @@ func (r *Replica) apply(ctx context.Context, row Row, m FileMetadata) (err error
 	e = OpenContent(counter, received, r.crypto.key, r.folder, row.BlobID, row.PathID)
 	stream.Close()
 	e = storedContentError(e, received.n, row.SealedSize)
-	if e == nil && (counter.n != m.Size || fmt.Sprintf("%x", h.Sum(nil)) != m.Hash) {
+	if e == nil && (counter.n != m.Size || !equalDigest(h.Sum(nil), hash)) {
 		e = ErrIntegrity
 	}
 	if e == nil {
@@ -2528,7 +2716,7 @@ func (r *Replica) apply(ctx context.Context, row Row, m FileMetadata) (err error
 	v, ve := r.inspect(p, local)
 	replaceExisting := false
 	if ve == nil {
-		dirty := (!known || !sameFile(v, i)) && (v.Directory || v.Hash != m.Hash || v.Size != m.Size)
+		dirty := (!known || !sameFile(v, i)) && (v.Directory || v.Hash != hash || v.Size != m.Size)
 		if dirty && !v.Directory && r.adoption {
 			conflict := variantPath(local, " (conflict from authority "+randomID()+")")
 			if e = renameIfAbsent(r.root, temp, conflict); e != nil {
@@ -2537,10 +2725,9 @@ func (r *Replica) apply(ctx context.Context, row Row, m FileMetadata) (err error
 			if e = r.syncParent(conflict); e != nil {
 				return e
 			}
-			r.mu.Lock()
-			r.status.Conflicts = append(r.status.Conflicts, conflict)
-			r.mu.Unlock()
-			return r.save(IndexEntry{Path: p, Local: local, Hash: indexHash(m.Hash), Version: row.Version, Size: m.Size, Mode: r.localMode(local, false)})
+			r.addConflict(conflict)
+			// The authority hash belongs to the conflict copy. Leave the local file unstamped so the next scan hashes it.
+			return r.save(IndexEntry{Path: p, Local: local, Hash: hash, Version: row.Version, Size: m.Size, Mode: r.localMode(local, false)})
 		}
 		if dirty || v.Directory {
 			if _, e = r.preserve(local); e != nil {
@@ -2565,7 +2752,7 @@ func (r *Replica) apply(ctx context.Context, row Row, m FileMetadata) (err error
 	if e = r.syncParent(local); e != nil {
 		return e
 	}
-	return r.save(IndexEntry{Path: p, Local: local, Hash: indexHash(m.Hash), Version: row.Version, Size: m.Size, Mode: r.localMode(local, false)})
+	return r.save(r.stampFile(IndexEntry{Path: p, Local: local, Hash: hash, Version: row.Version, Size: m.Size, Mode: r.localMode(local, false)}))
 }
 
 type countWriter struct {
@@ -2642,18 +2829,22 @@ func (r *Replica) storeBaseline() error {
 	return e
 }
 
-func (r *Replica) rejectedSameHash(hash string) bool {
-	if hash == "" || hash == "directory" {
-		return false
-	}
+func (r *Replica) rejectedHashes() map[[32]byte]bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if len(r.rejected) == 0 {
+		return nil
+	}
+	out := make(map[[32]byte]bool, len(r.rejected))
 	for _, rej := range r.rejected {
-		if rej.Hash == hash {
-			return true
+		if rej.Hash == "" || rej.Hash == "directory" {
+			continue
+		}
+		if h, e := parseHash(rej.Hash); e == nil {
+			out[h] = true
 		}
 	}
-	return false
+	return out
 }
 
 func (r *Replica) hashUnportable(local string) string {
@@ -2712,14 +2903,15 @@ func (r *Replica) persistStatus() error {
 	if e != nil {
 		return e
 	}
+	if slices.Equal(b, r.lastStatus) {
+		return nil
+	}
 	f, e := os.CreateTemp(r.opts.StateDir, "status-")
 	if e != nil {
 		return e
 	}
 	defer os.Remove(f.Name())
-	if _, e = f.Write(b); e == nil {
-		e = f.Sync()
-	}
+	_, e = f.Write(b)
 	ce := f.Close()
 	if e == nil {
 		e = ce
@@ -2727,7 +2919,32 @@ func (r *Replica) persistStatus() error {
 	if e != nil {
 		return e
 	}
-	return os.Rename(f.Name(), filepath.Join(r.opts.StateDir, "status.json"))
+	if e = os.Rename(f.Name(), filepath.Join(r.opts.StateDir, "status.json")); e != nil {
+		return e
+	}
+	r.lastStatus = b
+	return nil
+}
+
+func (r *Replica) pathByLocal(l string) (string, bool) {
+	if len(r.byLocal) > 0 {
+		if p, ok := r.byLocal[l]; ok {
+			return p, true
+		}
+	}
+	if i, ok := r.index[l]; ok && !i.Deleted && i.Local == l {
+		return i.Path, true
+	}
+	return "", false
+}
+
+func (r *Replica) foldedPath(f string) (string, bool) {
+	if len(r.byFold) > 0 {
+		if p, ok := r.byFold[f]; ok {
+			return p, true
+		}
+	}
+	return r.pathByLocal(f)
 }
 
 func (r *Replica) unremember(p string) {
@@ -2738,15 +2955,18 @@ func (r *Replica) unremember(p string) {
 			r.status.PlaceholderBytes -= old.Size
 			r.mu.Unlock()
 		}
-		if r.byLocal[old.Local] == p {
+		if len(r.byLocal) > 0 && r.byLocal[old.Local] == p {
 			delete(r.byLocal, old.Local)
 		}
-		folded := foldPath(old.Local)
-		if r.byFold[folded] == p {
-			delete(r.byFold, folded)
+		if len(r.byFold) > 0 {
+			folded := foldPath(old.Local)
+			if r.byFold[folded] == p {
+				delete(r.byFold, folded)
+			}
 		}
 		pid, _ := r.crypto.pathID(p)
 		delete(r.byID, indexHash(pid))
+		delete(r.pendingHashes, old.Local)
 		r.trackSpecial(old, false)
 		delete(r.index, p)
 		r.touch(old.Local)
@@ -2770,6 +2990,7 @@ func (r *Replica) Remember(v IndexEntry) {
 		v.Local = v.Path
 	}
 	r.unremember(v.Path)
+	delete(r.pendingHashes, v.Local)
 	r.trackSpecial(v, true)
 	r.index[v.Path] = v
 	r.touch(v.Local)
@@ -2782,12 +3003,12 @@ func (r *Replica) Remember(v IndexEntry) {
 	pid, _ := r.crypto.pathID(v.Path)
 	r.byID[indexHash(pid)] = v.Path
 	if !v.Deleted {
-		r.byLocal[v.Local] = v.Path
-		folded := foldPath(v.Local)
-		if folded == v.Local {
-			folded = v.Local
+		if v.Local != v.Path {
+			r.byLocal[v.Local] = v.Path
 		}
-		r.byFold[folded] = v.Path
+		if folded := foldPath(v.Local); folded != v.Local {
+			r.byFold[folded] = v.Path
+		}
 	}
 }
 
@@ -2854,11 +3075,11 @@ func (r *Replica) localBlocked(p string) bool {
 
 func (r *Replica) blockLocal(local string) {
 	r.blockedLocal[r.remotePath(local)] = true
-	if old, ok := r.byFold[foldPath(local)]; ok {
+	if old, ok := r.foldedPath(foldPath(local)); ok {
 		r.blockedLocal[old] = true
 	}
 	for parent := path.Dir(local); parent != "."; parent = path.Dir(parent) {
-		if old, ok := r.byFold[foldPath(parent)]; ok {
+		if old, ok := r.foldedPath(foldPath(parent)); ok {
 			r.blockedLocal[old+strings.TrimPrefix(local, parent)] = true
 			break
 		}
@@ -2909,7 +3130,7 @@ func (r *Replica) chmod(local string, remote uint32, directory bool) error {
 	return applyMode(f, remote, directory, r.localMode(local, directory))
 }
 
-func (r *Replica) moveRemote(row Row, m FileMetadata, old IndexEntry) error {
+func (r *Replica) moveRemote(row Row, m FileMetadata, hash [32]byte, old IndexEntry) error {
 	if foldPath(old.Local) == foldPath(m.Path) && old.Local != m.Path {
 		return ErrBusy
 	}
@@ -2927,7 +3148,7 @@ func (r *Replica) moveRemote(row Row, m FileMetadata, old IndexEntry) error {
 	if e != nil {
 		return e
 	}
-	if v.Hash != m.Hash || v.Size != m.Size {
+	if v.Directory || v.Hash != hash || v.Size != m.Size {
 		return ErrBusy
 	}
 	if r.exactExists(local) && local != old.Local {
@@ -2963,13 +3184,12 @@ func (r *Replica) moveRemote(row Row, m FileMetadata, old IndexEntry) error {
 		return e
 	}
 	old.Deleted = true
+	old.Mtime, old.Ctime = 0, 0
 	old.Version = row.Version
 	if e = r.save(old); e != nil {
 		return e
 	}
-	pid, _ := r.crypto.pathID(old.Path)
-	r.tombstones[pid] = row.Version
-	return r.save(IndexEntry{Path: m.Path, Local: local, Hash: indexHash(m.Hash), Version: row.Version, Size: m.Size, Mode: r.localMode(local, false)})
+	return r.save(r.stampFile(IndexEntry{Path: m.Path, Local: local, Hash: hash, Version: row.Version, Size: m.Size, Mode: r.localMode(local, false)}))
 }
 
 // pendingUpload is a ticket whose direct upload failed after the authority
@@ -2978,7 +3198,7 @@ func (r *Replica) moveRemote(row Row, m FileMetadata, old IndexEntry) error {
 type pendingUpload struct {
 	ticket  Ticket
 	request UploadRequest
-	hash    string
+	hash    [32]byte
 	until   time.Time
 }
 
@@ -2988,7 +3208,7 @@ const maxPendingUploads = 64
 // takePending returns the claimed ticket kept for p when the same content is
 // being sent under the same request. A ticket that no longer matches is
 // cancelled.
-func (r *Replica) takePending(ctx context.Context, p string, request UploadRequest, hash string) (Ticket, bool) {
+func (r *Replica) takePending(ctx context.Context, p string, request UploadRequest, hash [32]byte) (Ticket, bool) {
 	r.mu.Lock()
 	pending, ok := r.pendingUploads[p]
 	delete(r.pendingUploads, p)
@@ -3006,7 +3226,7 @@ func (r *Replica) takePending(ctx context.Context, p string, request UploadReque
 // keepPending keeps the ticket of a direct upload that failed with its claim
 // standing, until the time the error says the claim is known to last. The
 // authority's lease runs longer, so a kept ticket does not lapse in use.
-func (r *Replica) keepPending(p string, request UploadRequest, hash string, t Ticket, failure error) bool {
+func (r *Replica) keepPending(p string, request UploadRequest, hash [32]byte, t Ticket, failure error) bool {
 	var pending *pendingError
 	if !errors.As(failure, &pending) {
 		return false

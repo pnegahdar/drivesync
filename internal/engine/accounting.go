@@ -1,7 +1,43 @@
 package engine
 
+import "sort"
+
 // Account is a durable quota counter, updated with the selected folder delta.
 type Account struct{ Bytes, Rows, Folders int64 }
+
+type errNeedQuota struct{ owner Principal }
+
+func (e errNeedQuota) Error() string { return "drivesync: quota needed" }
+
+// account locks (PG: pg_advisory_xact_lock(lockOwner, key)) and loads once per tx.
+func (m *Metadata) account(key string) (Account, error) {
+	if m.Accounts == nil {
+		m.Accounts = map[string]Account{}
+	}
+	if m.accountsLoaded[key] || m.loadAccount == nil {
+		return m.Accounts[key], nil
+	}
+	a, err := m.loadAccount(key)
+	if err != nil {
+		return Account{}, err
+	}
+	if m.accountsLoaded == nil {
+		m.accountsLoaded = map[string]bool{}
+	}
+	m.accountsLoaded[key] = true
+	m.Accounts[key] = a
+	return a, nil
+}
+
+func (m *Metadata) quota(owner Principal) (Quota, error) {
+	if !m.hasQuotaPolicy {
+		return Quota{}, nil
+	}
+	if q, ok := m.quotas[owner]; ok {
+		return q, nil
+	}
+	return Quota{}, errNeedQuota{owner: owner}
+}
 
 func fileUsage(rows map[string]Row) (u Usage) {
 	for _, r := range rows {
@@ -71,12 +107,16 @@ func contributionTotals(m *Metadata, totals map[string]Usage) map[string]Account
 func accountDelta(a, old, next Account) Account {
 	return Account{sat(max(0, a.Bytes-old.Bytes), next.Bytes), sat(max(0, a.Rows-old.Rows), next.Rows), sat(max(0, a.Folders-old.Folders), next.Folders)}
 }
-func accountUsage(m *Metadata, key string) Account {
-	return accountDelta(m.Accounts[key], m.baseline[key], contributions(m)[key])
+func accountUsage(m *Metadata, key string) (Account, error) {
+	a, err := m.account(key)
+	if err != nil {
+		return Account{}, err
+	}
+	return accountDelta(a, m.baseline[key], contributions(m)[key]), nil
 }
-func ownerUsage(m *Metadata, p Principal) (int64, int64) {
-	a := accountUsage(m, principalKey(p))
-	return a.Bytes, a.Rows
+func ownerUsage(m *Metadata, p Principal) (int64, int64, error) {
+	a, err := accountUsage(m, principalKey(p))
+	return a.Bytes, a.Rows, err
 }
 
 // Prepare captures contributions before mutation. With partial/no file loading,
@@ -94,18 +134,30 @@ func (m *Metadata) Prepare(filesLoaded bool) {
 }
 
 // Finish computes contributions once and atomically updates caches/counters.
-func (m *Metadata) Finish() {
+func (m *Metadata) Finish() error {
 	extra := transferUsage(m)
 	next := contributionTotals(m, usageWithTransfers(m, extra))
 	if m.Accounts == nil {
 		m.Accounts = map[string]Account{}
 	}
+	var keys []string
 	for key, old := range m.baseline {
-		m.Accounts[key] = accountDelta(m.Accounts[key], old, next[key])
-		delete(next, key)
+		if old != next[key] {
+			keys = append(keys, key)
+		}
 	}
 	for key, a := range next {
-		m.Accounts[key] = accountDelta(m.Accounts[key], Account{}, a)
+		if _, ok := m.baseline[key]; !ok && a != (Account{}) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		a, err := m.account(key)
+		if err != nil {
+			return err
+		}
+		m.Accounts[key] = accountDelta(a, m.baseline[key], next[key])
 	}
 	for id, f := range m.Folders {
 		if m.transfersPartial {
@@ -116,6 +168,7 @@ func (m *Metadata) Finish() {
 		f.FileUsage = m.fileTotals(id)
 		m.Folders[id] = f
 	}
+	return nil
 }
 
 func transferUsage(m *Metadata) map[string]Usage {

@@ -80,7 +80,7 @@ func drainPostgresWakes(t *testing.T, meta testStore) {
 		}
 		select {
 		case <-sub.wake:
-			ids, _ := sub.take()
+			ids := sub.take()
 			if _, seen := ids[sentinel]; seen {
 				return
 			}
@@ -137,7 +137,7 @@ func seedPostgresFileRows(t *testing.T, pg *PostgresMetaStore, folder string, n 
 		if e != nil {
 			t.Fatal(e)
 		}
-		if _, e = tx.Exec("INSERT INTO "+pg.tbl("files")+"(folder,path,data) VALUES($1,$2,$3)", folder, v.PathID, data); e != nil {
+		if _, e = tx.Exec("INSERT INTO "+pg.tbl("files")+"(folder,path,version,blob,deleted,deleted_at,data) VALUES($1,$2,$3,$4,$5,$6,$7)", folder, v.PathID, int64(v.Version), v.BlobID, v.Deleted, v.DeletedAt, data); e != nil {
 			t.Fatal(e)
 		}
 	}
@@ -303,15 +303,15 @@ func TestPostgresMaintenanceUsesPartialIndexes(t *testing.T) {
 		return query(ctx, q, args...)
 	}
 	wanted = "folders_deleted"
-	if _, err := pages.ids(syncCtx, "folders", " AND live=0", "", "", 128); err != nil {
+	if _, err := pages.deletedFolders(syncCtx, "", "", 128); err != nil {
 		t.Fatal(err)
 	}
-	wanted = "files_tombstone_blobs"
+	wanted = "files_tb"
 	items, err := pages.tombstones(syncCtx, tombstoneKey{}, tombstoneKey{}, 0, 128)
 	if err != nil || len(items) != 1 {
 		t.Fatal(len(items), err)
 	}
-	wanted = "files_tombstone_bare"
+	wanted = "files_tz"
 	items, err = pages.tombstones(syncCtx, tombstoneKey{}, tombstoneKey{}, now+1, 128)
 	if err != nil || len(items) != 128 {
 		t.Fatal(len(items), err)
@@ -430,6 +430,9 @@ func TestPostgresConcurrentStartupRepairsInvalidIndex(t *testing.T) {
 	c := NewServer(original, NewMemoryBlobStore()).Client(owner)
 	for range 2 {
 		folderFor(t, c, Limits{})
+	}
+	if _, err := db.Exec("DELETE FROM " + original.tbl("settings") + " WHERE id='schema'"); err != nil {
+		t.Fatal(err)
 	}
 	index := original.tbl("folders_deleted")
 	if _, err := db.Exec("DROP INDEX " + index); err != nil {
@@ -619,7 +622,7 @@ func TestPostgresChangesCursorUsesTupleIndexCondition(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if got := plan.String(); !condition || !strings.Contains(got, "files_version") || strings.Contains(got, "Filter:") {
+	if got := plan.String(); !condition || !strings.Contains(got, "files_v") || strings.Contains(got, "Filter:") {
 		t.Fatalf("cursor was not an index condition:\n%s", got)
 	}
 }

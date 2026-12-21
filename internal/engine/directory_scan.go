@@ -298,13 +298,14 @@ type dirStamp struct {
 // Each entry costs one single-component Lstat; regular files are opened by
 // name inside their parent, without resolving the path again.
 type localScan struct {
-	r           *Replica
-	patterns    *ignoreRules
-	prior, next map[string]scanHash
-	out         map[string]LocalFile
-	skipped     []string
-	rootDev     uint64
-	seen        map[string]bool
+	r            *Replica
+	patterns     *ignoreRules
+	settledIndex []IndexEntry
+	pending      map[string]pendingHash
+	out          map[string]LocalFile
+	skipped      []string
+	rootDev      uint64
+	seen         map[string]bool
 	// What the scan leaves for the next scan to carry over: the folders it
 	// listed, the paths it blocked and why it skipped them.
 	listed  map[string]bool
@@ -341,7 +342,6 @@ type scanMemo struct {
 	remapped bool
 
 	out     map[string]LocalFile // by remote path
-	hashes  map[string]scanHash  // by local path
 	dirs    map[string]dirStamp  // local folders it listed or carried, with the inode it saw
 	blocked []string             // local paths it blocked
 	notes   []skipNote
@@ -458,8 +458,8 @@ func (s *localScan) add(p string, v LocalFile) {
 		delete(s.out, p)
 		s.block(v.Local)
 		s.block(prior.Local)
-		r.reject(v.Local, v.Local, v.Hash, fmt.Errorf("ambiguous remote path %s", p), false)
-		r.reject(prior.Local, prior.Local, prior.Hash, fmt.Errorf("ambiguous remote path %s", p), false)
+		r.reject(v.Local, v.Local, v.hashString(), fmt.Errorf("ambiguous remote path %s", p), false)
+		r.reject(prior.Local, prior.Local, prior.hashString(), fmt.Errorf("ambiguous remote path %s", p), false)
 		return
 	}
 	if !r.localBlocked(p) {
@@ -533,7 +533,7 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 			return nil
 		}
 		if prior, ok := r.index[p]; !ok || !prior.Deleted || !prior.Directory {
-			s.add(p, LocalFile{Path: p, Local: local, Hash: "directory", Mode: uint32(info.Mode().Perm()), Directory: true})
+			s.add(p, LocalFile{Path: p, Local: local, Mode: uint32(info.Mode().Perm()), Directory: true})
 		}
 		id := dirStamp{fileID{device(info), inodeOf(info)}, info.ModTime().UnixNano()}
 		s.ids[local] = id
@@ -542,6 +542,16 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 			return nil
 		}
 		return s.walk(child, local)
+	}
+	if strings.HasPrefix(name, ".drivesync-tmp-") && le == nil && !info.IsDir() {
+		if dir.Remove(name) == nil {
+			if f, oe := dir.Open("."); oe == nil {
+				_ = syncDirectoryFile(f)
+				f.Close()
+			}
+		}
+		delete(s.seen, local)
+		return nil
 	}
 	if s.patterns.ignoreOne(local, false) {
 		return nil
@@ -562,9 +572,11 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 		return nil
 	}
 	var v LocalFile
+	var sig fileSignature
+	var settled bool
 	e := le
 	if e == nil {
-		v, e = r.inspectStat(dir, name, p, local, info, s.prior, s.next)
+		v, sig, settled, e = r.inspectStat(dir, name, p, local, info)
 	}
 	if e != nil {
 		if !errors.Is(e, os.ErrNotExist) {
@@ -573,6 +585,20 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 		return nil
 	}
 	s.add(p, v)
+	if _, kept := s.out[p]; kept && settled {
+		if i, ok := r.index[p]; ok && !i.Deleted && !i.Directory && !i.Placeholder && !i.RemoteOnly && i.Local == local && sameFile(v, i) {
+			if _, memoed := i.memo(sig); !memoed {
+				updated := i
+				updated.Dev, updated.Inode, updated.Size, updated.Mtime, updated.Ctime = sig.dev, sig.ino, sig.size, sig.mtime, sig.ctime
+				s.settledIndex = append(s.settledIndex, updated)
+			}
+		} else {
+			if s.pending == nil {
+				s.pending = map[string]pendingHash{}
+			}
+			s.pending[local] = pendingHash{sig: sig, hash: v.Hash}
+		}
+	}
 	return nil
 }
 
@@ -580,8 +606,8 @@ func (s *localScan) visit(dir *os.Root, d os.DirEntry, local string) error {
 // the scope names and carries the rest of the tree over from the scope's memo;
 // errScopeStale says the memo no longer fits and the caller scans the whole
 // tree. The caller owns scanBounds, placeholder state, and status.
-func (r *Replica) scanTree(patterns *ignoreRules, prior, next map[string]scanHash, out map[string]LocalFile, scope *scanScope) (*localScan, error) {
-	s := &localScan{r: r, patterns: patterns, prior: prior, next: next, out: out, rootDev: r.scanBounds.dev, seen: map[string]bool{}, listed: map[string]bool{}, ids: map[string]dirStamp{".": {}}, scope: scope, carried: map[string]bool{}}
+func (r *Replica) scanTree(patterns *ignoreRules, out map[string]LocalFile, scope *scanScope) (*localScan, error) {
+	s := &localScan{r: r, patterns: patterns, out: out, rootDev: r.scanBounds.dev, seen: map[string]bool{}, listed: map[string]bool{}, ids: map[string]dirStamp{".": {}}, scope: scope, carried: map[string]bool{}}
 	if e := s.walk(r.root, "."); e != nil {
 		return s, e
 	}
@@ -656,12 +682,6 @@ func (s *localScan) carryOver() error {
 		s.splice()
 		return nil
 	}
-	for local, h := range memo.hashes {
-		r.compared++
-		if s.carries(local) {
-			s.next[local] = h
-		}
-	}
 	for p, v := range memo.out {
 		r.compared++
 		if !s.carries(v.Local) {
@@ -680,7 +700,7 @@ func (s *localScan) memo(rules []string) *scanMemo {
 	if s.changes.paths != nil {
 		return s.scope.memo
 	}
-	m := &scanMemo{listings: map[string]*scanListing{}, pending: map[string]bool{}, guide: s.r.opts.GuideName, blocks: maps.Clone(s.r.blockedLocal), out: maps.Clone(s.out), hashes: s.next, dirs: map[string]dirStamp{}, blocked: s.blocked, notes: s.notes, rules: rules}
+	m := &scanMemo{listings: map[string]*scanListing{}, pending: map[string]bool{}, guide: s.r.opts.GuideName, blocks: maps.Clone(s.r.blockedLocal), out: maps.Clone(s.out), dirs: map[string]dirStamp{}, blocked: s.blocked, notes: s.notes, rules: rules}
 	m.addListings(s)
 	if s.scope != nil {
 		for d, id := range s.scope.memo.dirs {

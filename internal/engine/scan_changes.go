@@ -31,7 +31,7 @@ func (c scanChanges) entries(r *Replica) iter.Seq2[string, IndexEntry] {
 // A listing owns its direct children only. Removing a directory retires
 // its entire old subtree, even if no event named any of its children.
 type scanListing struct {
-	paths, hashes, dirs []string
+	paths, dirs []string
 }
 
 func (m *scanMemo) listing(local string) *scanListing {
@@ -69,7 +69,8 @@ func (m *scanMemo) classify(r *Replica, p string) {
 	if !seen && (!known || i.Deleted) {
 		return
 	}
-	if !seen || !known || i.RemoteOnly || i.Local != v.Local || r.byLocal[i.Local] != p || r.localBlocked(p) || !sameFile(v, i) {
+	owner, _ := r.pathByLocal(i.Local)
+	if !seen || !known || i.RemoteOnly || i.Local != v.Local || owner != p || r.localBlocked(p) || !sameFile(v, i) {
 		m.pending[p] = true
 		return
 	}
@@ -92,10 +93,6 @@ func (m *scanMemo) addListings(s *localScan) {
 		l := m.listing(d)
 		l.dirs = append(l.dirs, d)
 	}
-	for local := range s.next {
-		l := m.listing(local)
-		l.hashes = append(l.hashes, local)
-	}
 	for p, v := range s.out {
 		l := m.listing(v.Local)
 		l.paths = append(l.paths, p)
@@ -110,10 +107,6 @@ func (s *localScan) retire(d string) {
 	if l := m.listings[d]; l != nil {
 		for _, child := range l.dirs {
 			s.retire(child)
-		}
-		for _, local := range l.hashes {
-			s.r.compared++
-			delete(m.hashes, local)
 		}
 		for _, p := range l.paths {
 			s.r.compared++
@@ -132,7 +125,6 @@ func (s *localScan) splice() {
 	m := s.scope.memo
 	s.retire(".")
 	m.addListings(s)
-	maps.Copy(m.hashes, s.next)
 	for p, v := range s.out {
 		m.revisit(p)
 		m.out[p] = v
@@ -166,22 +158,22 @@ func (r *Replica) trackSpecial(i IndexEntry, add bool) {
 	if i.Deleted {
 		return
 	}
+	r.trackDir(i, add)
 	if i.RemoteOnly {
 		if add {
 			if r.remoteOnlyPaths == nil {
-				r.remoteOnlyPaths = map[string]bool{}
+				r.remoteOnlyPaths = map[string]struct{}{}
 			}
-			r.remoteOnlyPaths[i.Path] = true
+			r.remoteOnlyPaths[i.Path] = struct{}{}
 		} else {
 			delete(r.remoteOnlyPaths, i.Path)
 		}
-	}
-	if i.Placeholder {
+	} else if i.Placeholder {
 		if add {
 			if r.placeholderPaths == nil {
-				r.placeholderPaths = map[string]bool{}
+				r.placeholderPaths = map[string]struct{}{}
 			}
-			r.placeholderPaths[i.Path] = true
+			r.placeholderPaths[i.Path] = struct{}{}
 		} else {
 			delete(r.placeholderPaths, i.Path)
 		}

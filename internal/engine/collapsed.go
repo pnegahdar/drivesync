@@ -11,6 +11,101 @@ import (
 	"strings"
 )
 
+type dirCount struct {
+	materialized    int
+	remoteOnlyBelow int
+	localLiveBelow  int
+}
+
+func (r *Replica) addDir(dir string, materialized, remoteOnlyBelow, localLiveBelow int) {
+	if r.dirs == nil {
+		r.dirs = map[string]*dirCount{}
+	}
+	d := r.dirs[dir]
+	if d == nil {
+		d = &dirCount{}
+		r.dirs[dir] = d
+	}
+	d.materialized += materialized
+	d.remoteOnlyBelow += remoteOnlyBelow
+	d.localLiveBelow += localLiveBelow
+	if d.materialized == 0 && d.remoteOnlyBelow == 0 && d.localLiveBelow == 0 {
+		delete(r.dirs, dir)
+	}
+}
+
+func (r *Replica) trackDir(v IndexEntry, add bool) {
+	if v.Deleted {
+		return
+	}
+	delta := 1
+	if !add {
+		delta = -1
+	}
+	if v.Local == v.Path {
+		if v.RemoteOnly {
+			for parent := path.Dir(v.Path); ; parent = path.Dir(parent) {
+				r.addDir(parent, 0, delta, delta)
+				if parent == "." {
+					break
+				}
+			}
+			return
+		}
+		r.materialized += delta
+		first := path.Dir(v.Path)
+		r.addDir(first, delta, 0, delta)
+		if first == "." {
+			return
+		}
+		for parent := path.Dir(first); ; parent = path.Dir(parent) {
+			r.addDir(parent, 0, 0, delta)
+			if parent == "." {
+				break
+			}
+		}
+		return
+	}
+	if v.RemoteOnly {
+		for parent := path.Dir(v.Path); ; parent = path.Dir(parent) {
+			r.addDir(parent, 0, delta, 0)
+			if parent == "." {
+				break
+			}
+		}
+	} else {
+		r.materialized += delta
+		r.addDir(path.Dir(v.Path), delta, 0, 0)
+	}
+	for parent := path.Dir(v.Local); ; parent = path.Dir(parent) {
+		r.addDir(parent, 0, 0, delta)
+		if parent == "." {
+			break
+		}
+	}
+}
+
+func (r *Replica) dirMaterialized(dir string) int {
+	if d := r.dirs[dir]; d != nil {
+		return d.materialized
+	}
+	return 0
+}
+
+func (r *Replica) dirRemoteOnlyBelow(dir string) int {
+	if d := r.dirs[dir]; d != nil {
+		return d.remoteOnlyBelow
+	}
+	return 0
+}
+
+func (r *Replica) dirLocalLiveBelow(dir string) int {
+	if d := r.dirs[dir]; d != nil {
+		return d.localLiveBelow
+	}
+	return 0
+}
+
 // planPlaceholders decides expansion using the complete authenticated path list,
 // before publication order or chunk boundaries can favor a deep subtree.
 func (r *Replica) planPlaceholders(metadata map[string]FileMetadata) {
@@ -21,30 +116,32 @@ func (r *Replica) planPlaceholders(metadata map[string]FileMetadata) {
 	if r.collapsed == nil {
 		r.collapsed = map[string]bool{}
 	}
-	entries := map[string]bool{}
-	for p, i := range r.index {
-		if !i.Deleted {
-			entries[p] = i.Directory
-		}
-	}
-	for _, m := range metadata {
-		if !r.patterns().ignore(m.Path, m.Directory) {
-			entries[m.Path] = m.Directory
-		}
-	}
-	children := map[string][]string{}
-	for p := range entries {
-		for q := path.Dir(p); q != "."; q = path.Dir(q) {
-			entries[q] = true
-		}
-	}
-	for p := range entries {
-		children[path.Dir(p)] = append(children[path.Dir(p)], p)
-	}
-	for p := range children {
-		sort.Strings(children[p])
-	}
 	if r.version == 0 {
+		entries := map[string]bool{}
+		for p, i := range r.index {
+			r.compared++
+			if !i.Deleted {
+				entries[p] = i.Directory
+			}
+		}
+		for _, m := range metadata {
+			r.compared++
+			if !r.patterns().ignore(m.Path, m.Directory) {
+				entries[m.Path] = m.Directory
+			}
+		}
+		children := map[string][]string{}
+		for p := range entries {
+			for q := path.Dir(p); q != "."; q = path.Dir(q) {
+				entries[q] = true
+			}
+		}
+		for p := range entries {
+			children[path.Dir(p)] = append(children[path.Dir(p)], p)
+		}
+		for p := range children {
+			sort.Strings(children[p])
+		}
 		// Replaying a partially committed initial pull makes the same decisions.
 		r.collapsed = map[string]bool{}
 		count := 0
@@ -65,14 +162,8 @@ func (r *Replica) planPlaceholders(metadata map[string]FileMetadata) {
 			}
 		}
 	}
-	materialized := 0
-	direct := map[string]int{}
-	for p, i := range r.index {
-		if !i.Deleted && !i.RemoteOnly {
-			materialized++
-			direct[path.Dir(p)]++
-		}
-	}
+	materialized := r.materialized
+	added := map[string]int{}
 	paths := make([]string, 0, len(metadata))
 	for _, m := range metadata {
 		paths = append(paths, m.Path)
@@ -85,13 +176,15 @@ func (r *Replica) planPlaceholders(metadata map[string]FileMetadata) {
 		return paths[a] < paths[b]
 	})
 	for _, p := range paths {
+		r.compared++
 		i, exists := r.index[p]
 		if exists && !i.Deleted && !i.RemoteOnly {
 			continue
 		}
+		parent := path.Dir(p)
 		remote := r.underCollapsed(p)
 		if r.version != 0 && !remote && (!exists || i.Deleted) {
-			remote = materialized >= r.opts.MaxPlaceholders || direct[path.Dir(p)] >= r.opts.MaxFolderPlaceholders
+			remote = materialized >= r.opts.MaxPlaceholders || r.dirMaterialized(parent)+added[parent] >= r.opts.MaxFolderPlaceholders
 		}
 		if exists && i.RemoteOnly {
 			remote = true
@@ -99,7 +192,7 @@ func (r *Replica) planPlaceholders(metadata map[string]FileMetadata) {
 		r.remotePlan[p] = remote
 		if !remote {
 			materialized++
-			direct[path.Dir(p)]++
+			added[parent]++
 		}
 	}
 	r.guidesDirty = true
@@ -107,6 +200,7 @@ func (r *Replica) planPlaceholders(metadata map[string]FileMetadata) {
 
 func (r *Replica) underCollapsed(p string) bool {
 	for parent := path.Dir(p); ; parent = path.Dir(parent) {
+		r.compared++
 		i, known := r.index[parent]
 		if r.collapsed[parent] || r.remotePlan[parent] || (known && !i.Deleted && i.RemoteOnly) {
 			return true
@@ -123,6 +217,9 @@ func (r *Replica) remoteLocal(p, pid string) string {
 	if i, ok := r.index[p]; ok && !i.Deleted {
 		return i.Local
 	}
+	if len(r.byLocal) == 0 && len(r.byFold) == 0 && foldPath(p) == p {
+		return p
+	}
 	parts := strings.Split(p, "/")
 	local := ""
 	for n, part := range parts {
@@ -134,7 +231,7 @@ func (r *Replica) remoteLocal(p, pid string) string {
 		want := path.Join(local, part)
 		local = want
 		for serial := 0; ; serial++ {
-			other, ok := r.byFold[foldPath(local)]
+			other, ok := r.foldedPath(foldPath(local))
 			if !ok || other == remote || r.index[other].Deleted {
 				break
 			}
@@ -205,14 +302,10 @@ func (r *Replica) includeRemoteOnly(local map[string]LocalFile, changes scanChan
 	}
 	present := map[string]bool{".": true}
 	checked := map[string]bool{".": true}
-	paths := r.remoteOnlyPaths
-	if changes.paths != nil {
-		paths = changes.paths
-	}
-	for p := range paths {
+	visit := func(p string) {
 		i := r.index[p]
 		if !i.RemoteOnly || i.Deleted {
-			continue
+			return
 		}
 		anchor := r.remoteOnlyAnchor(i)
 		if !checked[anchor] {
@@ -222,7 +315,16 @@ func (r *Replica) includeRemoteOnly(local map[string]LocalFile, changes scanChan
 			checked[anchor] = true
 		}
 		if present[anchor] {
-			local[p] = LocalFile{Path: p, Local: i.Local, Hash: i.hashString(), Size: i.Size, Mode: i.Mode, Directory: i.Directory}
+			local[p] = LocalFile{Path: p, Local: i.Local, Hash: i.Hash, Size: i.Size, Mode: i.Mode, Directory: i.Directory}
+		}
+	}
+	if changes.paths != nil {
+		for p := range changes.paths {
+			visit(p)
+		}
+	} else {
+		for p := range r.remoteOnlyPaths {
+			visit(p)
 		}
 	}
 }
@@ -244,6 +346,12 @@ func (r *Replica) prepareRemoteOnly(ctx context.Context, scope *scanScope) error
 	if len(r.remoteOnlyPaths) == 0 {
 		return nil
 	}
+	return r.withPullBatch(ctx, func() error {
+		return r.prepareRemoteOnlyBatched(ctx, scope)
+	})
+}
+
+func (r *Replica) prepareRemoteOnlyBatched(ctx context.Context, scope *scanScope) error {
 	// A walk visits only materialized paths, avoiding one Lstat per remote row.
 	var first error
 	patterns := r.patterns()
@@ -296,7 +404,11 @@ func (r *Replica) prepareRemoteOnly(ctx context.Context, scope *scanScope) error
 						}
 						continue
 					}
-					if e = r.syncParent(local); e != nil {
+					if r.pullIndex != nil {
+						if _, e = r.pullIndex.prepareParent(local); e != nil {
+							return e
+						}
+					} else if e = r.syncParent(local); e != nil {
 						return e
 					}
 					i.RemoteOnly, i.Placeholder = false, false
@@ -338,14 +450,20 @@ func (r *Replica) prepareRemoteOnly(ctx context.Context, scope *scanScope) error
 }
 
 func (r *Replica) materializeParents(local string) error {
-	if e := r.safe(local); e != nil {
-		return e
-	}
-	if e := durableMkdirAll(r.root, path.Dir(local)); e != nil {
-		return e
+	if r.pullIndex != nil {
+		if _, e := r.pullIndex.prepareParent(local); e != nil {
+			return e
+		}
+	} else {
+		if e := r.safe(local); e != nil {
+			return e
+		}
+		if e := durableMkdirAll(r.root, path.Dir(local)); e != nil {
+			return e
+		}
 	}
 	for parent := path.Dir(local); parent != "."; parent = path.Dir(parent) {
-		p, ok := r.byLocal[parent]
+		p, ok := r.pathByLocal(parent)
 		if !ok {
 			continue
 		}
@@ -388,8 +506,14 @@ func (r *Replica) fetchTargetUnchanged(i IndexEntry, local string) bool {
 // descendants at the new location before ordinary same-hash rename detection.
 // Missing contents can then never become delete-only changes for that move.
 func (r *Replica) prepareCollapsedMoves(local map[string]LocalFile) {
+	if len(r.collapsed) == 0 || len(r.remoteOnlyPaths) == 0 {
+		return
+	}
 	sources := map[uint64]IndexEntry{}
 	for p := range r.collapsed {
+		if r.dirRemoteOnlyBelow(p) == 0 {
+			continue
+		}
 		i, ok := r.index[p]
 		if !ok || i.Deleted || i.RemoteOnly || i.Inode == 0 {
 			continue
@@ -416,8 +540,13 @@ func (r *Replica) prepareCollapsedMoves(local map[string]LocalFile) {
 		if !ok {
 			continue
 		}
-		for child, i := range r.index {
-			if i.Deleted || !i.RemoteOnly || !strings.HasPrefix(child, old.Path+"/") {
+		prefix := old.Path + "/"
+		for child := range r.remoteOnlyPaths {
+			if !strings.HasPrefix(child, prefix) {
+				continue
+			}
+			i := r.index[child]
+			if i.Deleted || !i.RemoteOnly {
 				continue
 			}
 			next := p + strings.TrimPrefix(child, old.Path)
@@ -439,10 +568,10 @@ func (r *Replica) prepareCollapsedMoves(local map[string]LocalFile) {
 					r.scanTransient = r.scanTransient || transientFSError(e)
 					continue
 				}
-				local[next] = LocalFile{Path: next, Local: nextLocal, Hash: "directory", Directory: true, Mode: i.Mode}
+				local[next] = LocalFile{Path: next, Local: nextLocal, Directory: true, Mode: i.Mode}
 				continue
 			}
-			local[next] = LocalFile{Path: next, Local: nextLocal, Hash: i.hashString(), Size: i.Size, Mode: i.Mode}
+			local[next] = LocalFile{Path: next, Local: nextLocal, Hash: i.Hash, Size: i.Size, Mode: i.Mode}
 			r.placeholderMoved[next] = i
 		}
 	}

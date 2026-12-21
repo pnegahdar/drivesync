@@ -43,7 +43,6 @@ func (s *Server) compactTombstones(ctx context.Context) error {
 					failed.add(e)
 					continue
 				}
-				s.notify(folder)
 			}
 			return nil
 		})
@@ -68,7 +67,6 @@ func (s *Server) compact(ctx context.Context, folder string, paths []string, cut
 			}
 		}
 		if changed {
-			f.Folder.Version++
 			m.Folders[folder] = f
 		}
 		return nil

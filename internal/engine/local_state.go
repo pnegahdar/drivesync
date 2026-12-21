@@ -69,7 +69,10 @@ func (r *Replica) start() {
 func (r *Replica) watch() {
 	var mu sync.Mutex
 	installed, failed := false, false
-	onFailure := func() {
+	failWith := func(err error) {
+		if err != nil {
+			r.addError(err)
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		failed = true
@@ -77,6 +80,7 @@ func (r *Replica) watch() {
 			r.watchFailed()
 		}
 	}
+	onFailure := func() { failWith(nil) }
 	var stop func()
 	var e error
 	kind := "external"
@@ -84,7 +88,7 @@ func (r *Replica) watch() {
 	if r.opts.Watcher != nil {
 		stop, vouches, e = r.opts.Watcher.Watch(r.dir, r.noteLocalChange, onFailure)
 	} else {
-		stop, kind, e = watchDirectory(r.ctx, r.dir, r.noteLocalChange, onFailure)
+		stop, kind, e = watchRoot(r.ctx, r.dir, r.noteLocalChange, failWith)
 		vouches = watcherVouches && kind != "polling"
 	}
 	if e != nil {
@@ -410,9 +414,12 @@ func (r *Replica) run() {
 }
 
 // debounce waits until neither the watcher nor the listener has spoken for
-// Debounce. It reports false once the replica closes.
+// Debounce, or at most min(10*Debounce, 2s) so continuous churn cannot starve
+// passes. It reports false once the replica closes.
 func (r *Replica) debounce() bool {
-	timer := time.NewTimer(r.opts.Debounce)
+	limit := min(10*r.opts.Debounce, 2*time.Second)
+	deadline := time.Now().Add(limit)
+	timer := time.NewTimer(min(r.opts.Debounce, limit))
 	defer timer.Stop()
 	for {
 		select {
@@ -423,6 +430,10 @@ func (r *Replica) debounce() bool {
 		case <-timer.C:
 			return true
 		}
-		timer.Reset(r.opts.Debounce)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return true
+		}
+		timer.Reset(min(r.opts.Debounce, remaining))
 	}
 }

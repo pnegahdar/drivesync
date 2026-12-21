@@ -110,11 +110,16 @@ func AllowLocalBlobURLs() {
 	blobHTTP = newBlobHTTP(true)
 }
 
-func newBlobHTTP(allowLocal bool) *http.Client {
+func transport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.Proxy = nil
 	t.MaxIdleConnsPerHost = 64
 	t.MaxIdleConns = 256
+	return t
+}
+
+func newBlobHTTP(allowLocal bool) *http.Client {
+	t := transport()
+	t.Proxy = nil
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
 		host, _, e := net.SplitHostPort(address)
 		if e != nil {
@@ -286,6 +291,16 @@ func (r *Replica) stage(ctx context.Context, row Row) stagedDownload {
 	s.release = releases[0]
 	return s
 }
+var downloadCopyPool = sync.Pool{
+	New: func() any {
+		return new([32 * 1024]byte)
+	},
+}
+
+// writerOnly hides os.File.ReadFrom so io.CopyBuffer uses the pooled buffer
+// instead of falling through os.File.genericReadFrom and allocating 32 KiB.
+type writerOnly struct{ io.Writer }
+
 func (r *Replica) stageSealed(ctx context.Context, row Row) (result stagedDownload) {
 	defer func() {
 		var pathError *os.PathError
@@ -300,8 +315,9 @@ func (r *Replica) stageSealed(ctx context.Context, row Row) (result stagedDownlo
 	result = stagedDownload{name: f.Name()}
 	stream, e := r.download(ctx, row)
 	if e == nil {
+		buf := downloadCopyPool.Get().(*[32 * 1024]byte)
 		var n int64
-		n, e = io.Copy(f, io.LimitReader(stream, row.SealedSize+1))
+		n, e = io.CopyBuffer(writerOnly{f}, io.LimitReader(stream, row.SealedSize+1), buf[:])
 		_, direct := stream.(slotBody).ReadCloser.(directBody)
 		stream.Close()
 		if e != nil && direct && ctx.Err() == nil && isTransferError(e) {
@@ -313,10 +329,11 @@ func (r *Replica) stageSealed(ctx context.Context, row Row) (result stagedDownlo
 				stream, e = r.proxyDownload(ctx, row)
 			}
 			if e == nil {
-				n, e = io.Copy(f, io.LimitReader(stream, row.SealedSize+1))
+				n, e = io.CopyBuffer(writerOnly{f}, io.LimitReader(stream, row.SealedSize+1), buf[:])
 				stream.Close()
 			}
 		}
+		downloadCopyPool.Put(buf)
 		if e == nil && n > row.SealedSize {
 			e = ErrIntegrity
 		}
@@ -412,7 +429,7 @@ func (r *Replica) needsDownload(row Row, m FileMetadata) bool {
 	}
 	var info os.FileInfo
 	var statErr error
-	if r.pullIndex != nil && r.opts.OnDemand {
+	if r.pullIndex != nil {
 		info, statErr = r.pullIndex.lookup(local)
 	} else {
 		if r.safe(local) != nil {
@@ -424,8 +441,27 @@ func (r *Replica) needsDownload(row Row, m FileMetadata) bool {
 		if r.ownsPlaceholder(i, info) {
 			return !r.opts.OnDemand
 		}
-		if v, e := r.inspect(m.Path, local); e != nil || (!v.Directory && v.Hash == m.Hash && v.Size == m.Size) {
+		if emptyPlaceholder(info) {
 			return false
+		}
+		if info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
+			return false
+		}
+		if info.Mode().IsRegular() && info.Size() == m.Size {
+			want, err := parseHash(m.Hash)
+			if err != nil || m.Hash == "" {
+				return false
+			}
+			if sig, ok := statSignature(info); ok {
+				if h, ok := i.memo(sig); ok {
+					return h != want
+				}
+			}
+			if !known || i.Deleted || i.Awaiting || r.adoption || i.Hash == want {
+				if v, e := r.inspect(m.Path, local); e != nil || (!v.Directory && v.Hash == want && v.Size == m.Size) {
+					return false
+				}
+			}
 		}
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return false

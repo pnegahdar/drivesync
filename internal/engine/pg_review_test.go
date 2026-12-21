@@ -554,7 +554,7 @@ func bulkRows(t *testing.T, m testStore, f string, n int) {
 	t.Helper()
 	switch s := m.(type) {
 	case *PostgresMetaStore:
-		if _, err := s.db.Exec(`INSERT INTO "`+s.schema+`".files(folder,path,data) SELECT $1, lpad(to_hex(g),64,'0'), convert_to('{"FolderID":"'||$1||'","PathID":"'||lpad(to_hex(g),64,'0')||'","BlobID":"'||md5(g::text)||'","Version":1,"SealedSize":100,"Metadata":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","Deleted":false,"DeletedAt":0}','UTF8') FROM generate_series(1,$2::int) g`, f, n); err != nil {
+		if _, err := s.db.Exec(`INSERT INTO "`+s.schema+`".files(folder,path,version,blob,deleted,deleted_at,data) SELECT $1, lpad(to_hex(g),64,'0'), 1, md5(g::text), false, 0, convert_to('{"FolderID":"'||$1||'","PathID":"'||lpad(to_hex(g),64,'0')||'","BlobID":"'||md5(g::text)||'","Version":1,"SealedSize":100,"Metadata":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","Deleted":false,"DeletedAt":0}','UTF8') FROM generate_series(1,$2::int) g`, f, n); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := s.db.Exec(`ANALYZE "` + s.schema + `".files`); err != nil {
@@ -565,14 +565,15 @@ func bulkRows(t *testing.T, m testStore, f string, n int) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		stmt, err := tx.Prepare("INSERT INTO files(folder,path,data) VALUES(?,?,?)")
+		stmt, err := tx.Prepare("INSERT INTO files(folder,path,version,blob,deleted,deleted_at,data) VALUES(?,?,1,?,0,0,?)")
 		if err != nil {
 			t.Fatal(err)
 		}
 		for g := 1; g <= n; g++ {
 			pid := fmt.Sprintf("%064x", g)
-			data := fmt.Sprintf(`{"FolderID":"%s","PathID":"%s","BlobID":"%032x","Version":1,"SealedSize":100,"Metadata":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","Deleted":false,"DeletedAt":0}`, f, pid, g)
-			if _, err = stmt.Exec(f, pid, []byte(data)); err != nil {
+			blob := fmt.Sprintf("%032x", g)
+			data := fmt.Sprintf(`{"FolderID":"%s","PathID":"%s","BlobID":"%s","Version":1,"SealedSize":100,"Metadata":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","Deleted":false,"DeletedAt":0}`, f, pid, blob)
+			if _, err = stmt.Exec(f, pid, blob, []byte(data)); err != nil {
 				t.Fatal(err)
 			}
 		}

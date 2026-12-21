@@ -131,6 +131,8 @@ type Options struct {
 	OnDemand bool
 	// Downloads bounds concurrent blob downloads; zero selects 8.
 	Downloads int
+	// Uploads bounds concurrent blob uploads; zero selects 8.
+	Uploads int
 	// MaxPlaceholders bounds the placeholders an on-demand replica creates,
 	// breadth first; zero selects 20,000. MaxFolderPlaceholders bounds one
 	// folder's direct placeholders; zero selects 1,000. A folder past either

@@ -253,19 +253,21 @@ func (s *Server) Handler(auth Authenticator) http.Handler {
 			case "snapshot":
 				out.Version, out.URL, e = c.Snapshot(r.Context(), req.Folder)
 			case "wait_many":
-				ctx, cancel := context.WithTimeout(r.Context(), s.waitDeadline)
-				out.Versions, e = s.waitMany(ctx, r.Context(), p, req.Waits)
-				cancel()
+				out.Versions, e = s.WaitMany(r.Context(), p, req.Waits)
+				if r.Context().Err() != nil && e == nil {
+					e = r.Context().Err()
+				}
 			case "wait":
-				ctx, cancel := context.WithTimeout(r.Context(), s.waitDeadline)
-				out.Version, e = c.Wait(ctx, req.Folder, req.After)
-				cancel()
+				gen := s.wakes.generation()
+				out.Version, e = s.wait(r.Context(), p, req.Folder, req.After, s.waitDeadline)
 				if errors.Is(e, context.DeadlineExceeded) && r.Context().Err() == nil {
-					// Access is checked again here: revocation and deletion end a
-					// wait even when it timed out first.
-					ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-					out.Version, e = s.folderVersion(ctx, p, req.Folder)
-					cancel()
+					if s.wakes.generation() == gen {
+						out.Version, e = req.After, nil
+					} else {
+						ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+						out.Version, e = s.folderVersion(ctx, p, req.Folder)
+						cancel()
+					}
 				}
 			default:
 				e = ErrInvalid
@@ -311,7 +313,7 @@ type HTTPClient struct {
 }
 
 func NewHTTPClient(base string, headers http.Header) *HTTPClient {
-	return &HTTPClient{BaseURL: strings.TrimRight(base, "/"), HTTP: &http.Client{}, Headers: headers.Clone(), MaxResponseBytes: 64 << 20}
+	return &HTTPClient{BaseURL: strings.TrimRight(base, "/"), HTTP: &http.Client{Transport: transport()}, Headers: headers.Clone(), MaxResponseBytes: 64 << 20}
 }
 func (c *HTTPClient) request(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
 	if _, e := url.ParseRequestURI(c.BaseURL); e != nil {
@@ -407,35 +409,50 @@ func (c *HTTPClient) Commit(x context.Context, id string, m []Mutation) (Delta, 
 	v, e := c.rpc(x, WireRequest{Op: "commit", Folder: id, Mutations: m})
 	return v.Delta, e
 }
-func (c *HTTPClient) Changes(x context.Context, id string, v uint64) (Delta, error) {
-	var out Delta
+func (c *HTTPClient) ChangesPages(x context.Context, id string, v uint64, fn func(Delta) error) error {
 	page := ""
 	until := uint64(0)
 	for {
 		r, e := c.rpc(x, WireRequest{Op: "changes", Folder: id, After: v, Until: until, Page: page})
 		if errors.Is(e, errFullRestart) {
-			out = Delta{}
 			page = ""
 			until = 0
 			v = 0
 			continue
 		}
 		if e != nil {
-			return Delta{}, e
+			return e
 		}
-		out.Rows = append(out.Rows, r.Delta.Rows...)
-		out.Version = r.Delta.Version
-		out.Horizon = r.Delta.Horizon
-		out.Full = r.Delta.Full
-		until = out.Version
-		if r.Delta.Next == "" {
-			return out, nil
+		until = r.Delta.Version
+		if r.Delta.Next != "" && r.Delta.Next == page {
+			return ErrInvalid
 		}
-		if r.Delta.Next == page {
-			return Delta{}, ErrInvalid
+		next := r.Delta.Next
+		if e = fn(r.Delta); e != nil {
+			return e
 		}
-		page = r.Delta.Next
+		if next == "" {
+			return nil
+		}
+		page = next
 	}
+}
+func (c *HTTPClient) Changes(x context.Context, id string, v uint64) (Delta, error) {
+	var out Delta
+	e := c.ChangesPages(x, id, v, func(d Delta) error {
+		if d.Full && (!out.Full || len(d.Rows) > 0 && len(out.Rows) > 0 && d.Rows[0].PathID <= out.Rows[len(out.Rows)-1].PathID) {
+			out = Delta{}
+		}
+		out.Rows = append(out.Rows, d.Rows...)
+		out.Version = d.Version
+		out.Horizon = d.Horizon
+		out.Full = d.Full
+		return nil
+	})
+	if e != nil {
+		return Delta{}, e
+	}
+	return out, nil
 }
 
 // Validate the raw JSON before encoding/json can replace malformed UTF-8 or

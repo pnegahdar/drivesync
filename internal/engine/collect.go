@@ -15,25 +15,32 @@ import (
 // the order of a key. Each page follows after and, when until is not zero, does
 // not pass it. Keys are compared by the store, never in Go.
 type maintenancePages interface {
-	ticketPage(ctx context.Context, after, until string, limit int) ([]surveyedTicket, error)
-	deletedFolders(ctx context.Context, after, until string, limit int) ([]string, error)
-	garbagePage(ctx context.Context, after, until string, limit int) ([]string, error)
+	ticketPage(ctx context.Context, now int64, after, until dueKey, limit int) ([]surveyedTicket, error)
+	deletedFolders(ctx context.Context, after, until string, limit int) ([]deletedFolder, error)
+	garbagePage(ctx context.Context, now int64, after, until dueKey, limit int) ([]dueKey, error)
 	// garbageBatch is how many garbage rows are read, confirmed, and deleted at
 	// a time. Each batch is its own transaction, so the writer is released
 	// between batches.
 	garbageBatch() int
 	// unreferencedGarbage reads, from one committed snapshot, the rows of one
-	// folder's consecutive keys whose blob no ticket or live file row names.
-	unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]Garbage, error)
+	// folder's keys whose blob no ticket or live file row names.
+	unreferencedGarbage(ctx context.Context, folder string, keys []string) (map[string]int64, error)
 	// tombstonePage reads tombstones whose blob is stored, or with a cutoff,
 	// those whose blob is gone and that are older than it.
 	tombstonePage(ctx context.Context, after, until tombstoneKey, cutoff int64, limit int) ([]tombstone, error)
 	folderRows(ctx context.Context, folder string, limit int) ([]Row, error)
 }
+type dueKey struct {
+	due int64
+	id  string
+}
 type surveyedTicket struct {
+	due int64
 	Ticket
-	epoch         string
-	folderDeleted bool
+}
+type deletedFolder struct {
+	id string
+	FolderRecord
 }
 type tombstoneKey struct {
 	at           int64
@@ -55,8 +62,34 @@ func (c *cursor[K]) get() K  { c.mu.Lock(); defer c.mu.Unlock(); return c.at }
 func (c *cursor[K]) set(k K) { c.mu.Lock(); c.at = k; c.mu.Unlock() }
 
 type maintenanceCursors struct {
-	tickets, folders, removals, garbage cursor[string]
-	tombstones, compactable             cursor[tombstoneKey]
+	tickets, garbage        cursor[dueKey]
+	folders, removals       cursor[string]
+	tombstones, compactable cursor[tombstoneKey]
+	unackedMu               sync.Mutex
+	unacked                 map[string]Ticket
+}
+
+func (c *maintenanceCursors) noteUnacked(t Ticket) {
+	c.unackedMu.Lock()
+	if c.unacked == nil {
+		c.unacked = map[string]Ticket{}
+	}
+	c.unacked[t.ID] = t
+	c.unackedMu.Unlock()
+}
+
+func (c *maintenanceCursors) takeUnacked() map[string][]Ticket {
+	c.unackedMu.Lock()
+	defer c.unackedMu.Unlock()
+	if len(c.unacked) == 0 {
+		return nil
+	}
+	out := map[string][]Ticket{}
+	for _, t := range c.unacked {
+		out[t.FolderID] = append(out[t.FolderID], t)
+	}
+	c.unacked = nil
+	return out
 }
 
 // maintenanceTime bounds each phase of a pass separately, so a backlog in one
@@ -140,9 +173,8 @@ type deletePass struct {
 	paused  bool // the provider asked for less, or is unavailable
 }
 
-// remove deletes one blob and reports whether its charge may be released.
-func (d *deletePass) remove(phase context.Context, call func(context.Context) error) bool {
-	e := call(phase)
+// removed records a blob deletion result and reports whether its charge may be released.
+func (d *deletePass) removed(phase context.Context, e error) bool {
 	if e == nil || errors.Is(e, os.ErrNotExist) {
 		d.deleted++
 		return true
@@ -177,7 +209,7 @@ func (s *Server) reportMaintenance(ctx context.Context, e error) {
 func (s *Server) collect(ctx context.Context) error {
 	d := &deletePass{}
 	for _, run := range []func(context.Context, context.Context, *deletePass) error{
-		s.retireTickets, s.retireDeletedFolders, s.collectGarbage, s.collectTombstones, s.removeDeletedFolders,
+		s.retireTickets, s.retireDeletedFolders, s.collectGarbage, s.collectTombstones, s.removeDeletedFolders, s.migrateFiles,
 	} {
 		if ctx.Err() != nil {
 			break
@@ -201,123 +233,161 @@ func (s *Server) settle(ctx context.Context, fn func(context.Context) error) err
 	return fn(ctx)
 }
 
+func (s *Server) retireTicketMap(phase context.Context, stale map[string][]Ticket, requeue bool, d *deletePass) error {
+	for folder, tickets := range stale {
+		if phase.Err() != nil {
+			if requeue {
+				for _, t := range tickets {
+					s.cursors.noteUnacked(t)
+				}
+			}
+			return errPhaseOver
+		}
+		ids, blobs := make([]string, 0, len(tickets)), make([]string, 0, len(tickets))
+		for _, t := range tickets {
+			ids = append(ids, t.ID)
+			blobs = append(blobs, folder+"/"+t.BlobID)
+		}
+		e := s.Meta.Transaction(maintenanceScope(phase, folder, []string{}, ids, blobs), func(m *Metadata) error {
+			f, folderExists := m.Folders[folder]
+			folderDeleted := !folderExists || f.Deleted
+			for tid, t := range m.Tickets {
+				// A retry may have renewed it since the survey. Completed publications
+				// remain charged until this durable retirement succeeds.
+				if !s.ticketStale(t, folderDeleted, f.AuthEpoch) {
+					continue
+				}
+				if folderExists {
+					s.retireTicket(m, t)
+				}
+				delete(m.Tickets, tid)
+				key := folder + "/" + t.BlobID
+				g, ok := m.Garbage[key]
+				if !ok || s.garbageHeld(g) || s.writingLive(t) {
+					continue
+				}
+				g.Writing, g.Writer, g.Lease = false, "", time.Time{}
+				m.Garbage[key] = g
+			}
+			return nil
+		})
+		if e != nil && requeue {
+			for _, t := range tickets {
+				s.cursors.noteUnacked(t)
+			}
+		}
+		if phase.Err() != nil && e != nil {
+			return e
+		}
+		if e != nil && !serializationFailure(e) {
+			d.add(e)
+		}
+	}
+	return nil
+}
+
 func (s *Server) retireTickets(phase, ctx context.Context, d *deletePass) error {
+	if unacked := s.cursors.takeUnacked(); len(unacked) > 0 {
+		if e := s.retireTicketMap(phase, unacked, true, d); e != nil {
+			return e
+		}
+	}
+	now := s.now().UnixNano()
 	return sweep(phase, &s.cursors.tickets,
-		func(after, until string) ([]surveyedTicket, error) {
-			return s.Meta.ticketPage(phase, after, until, maintenanceBatch)
+		func(after, until dueKey) ([]surveyedTicket, error) {
+			return s.Meta.ticketPage(phase, now, after, until, maintenanceBatch)
 		},
-		func(t surveyedTicket) string { return t.ID },
+		func(t surveyedTicket) dueKey { return dueKey{due: t.due, id: t.ID} },
 		func(page []surveyedTicket) error {
 			stale := map[string][]Ticket{}
 			for _, t := range page {
-				if s.ticketStale(t.Ticket, t.folderDeleted, t.epoch) {
-					stale[t.FolderID] = append(stale[t.FolderID], t.Ticket)
-				}
+				stale[t.FolderID] = append(stale[t.FolderID], t.Ticket)
 			}
-			for folder, tickets := range stale {
+			return s.retireTicketMap(phase, stale, false, d)
+		})
+}
+
+// Folder deletion is acknowledged before any row scan. Retirement work loops
+// batches within the phase budget and transfers the complete row charge to cleanup.
+func (s *Server) retireDeletedFolders(phase, ctx context.Context, d *deletePass) error {
+	return s.sweepDeletedFolders(phase, &s.cursors.folders, func(f deletedFolder) error {
+		for {
+			if phase.Err() != nil {
+				return errPhaseOver
+			}
+			rows, e := s.Meta.folderRows(phase, f.id, 512)
+			if e != nil {
+				if phase.Err() != nil {
+					return e
+				}
+				d.add(e)
+				return nil
+			}
+			if len(rows) == 0 {
+				return nil
+			}
+			full := len(rows) == 512
+			for len(rows) > 0 {
 				if phase.Err() != nil {
 					return errPhaseOver
 				}
-				ids, blobs := []string{}, []string{}
-				for _, t := range tickets {
-					ids = append(ids, t.ID)
-					blobs = append(blobs, folder+"/"+t.BlobID)
+				batch := rows[:min(len(rows), maintenanceBatch)]
+				rows = rows[len(batch):]
+				paths, blobs := make([]string, 0, len(batch)), []string{}
+				for _, row := range batch {
+					paths = append(paths, row.PathID)
+					if row.BlobID != "" {
+						blobs = append(blobs, f.id+"/"+row.BlobID)
+					}
 				}
-				e := s.Meta.Transaction(maintenanceScope(phase, folder, []string{}, ids, blobs), func(m *Metadata) error {
-					for tid, t := range m.Tickets {
-						// A retry may have renewed it since the survey. Completed publications
-						// remain charged until this durable retirement succeeds.
-						if !s.ticketStale(t, m.Folders[folder].Deleted, m.Folders[folder].AuthEpoch) {
-							continue
+				retired := false
+				e = s.Meta.Transaction(maintenanceScope(phase, f.id, paths, []string{}, blobs), func(m *Metadata) error {
+					if !m.Folders[f.id].Deleted {
+						return nil
+					}
+					retired = true
+					for pid, row := range m.Files[f.id] {
+						if row.BlobID != "" {
+							m.Garbage[f.id+"/"+row.BlobID] = Garbage{FolderID: f.id, BlobID: row.BlobID, Owner: m.Folders[f.id].Folder.Owner, Size: rowBytes(row)}
 						}
-						s.retireTicket(m, t)
-						delete(m.Tickets, tid)
-						key := folder + "/" + t.BlobID
-						g, ok := m.Garbage[key]
-						if !ok || s.garbageHeld(g) || s.writingLive(t) {
-							continue
-						}
-						g.Writing = false
-						m.Garbage[key] = g
+						delete(m.Files[f.id], pid)
 					}
 					return nil
 				})
 				if phase.Err() != nil && e != nil {
 					return e
 				}
-				if e != nil && !serializationFailure(e) {
-					d.add(e)
-				}
-			}
-			return nil
-		})
-}
-
-// Folder deletion is acknowledged before any row scan. Retirement work is
-// bounded per pass and transfers the complete row charge to cleanup.
-func (s *Server) retireDeletedFolders(phase, ctx context.Context, d *deletePass) error {
-	return s.sweepDeletedFolders(phase, &s.cursors.folders, func(folder string) error {
-		rows, e := s.Meta.folderRows(phase, folder, 512)
-		if e != nil {
-			if phase.Err() != nil {
-				return e
-			}
-			d.add(e)
-			return nil
-		}
-		for len(rows) > 0 {
-			if phase.Err() != nil {
-				return errPhaseOver
-			}
-			batch := rows[:min(len(rows), maintenanceBatch)]
-			rows = rows[len(batch):]
-			paths, blobs := []string{}, []string{}
-			for _, row := range batch {
-				paths = append(paths, row.PathID)
-				if row.BlobID != "" {
-					blobs = append(blobs, folder+"/"+row.BlobID)
-				}
-			}
-			e = s.Meta.Transaction(maintenanceScope(phase, folder, paths, []string{}, blobs), func(m *Metadata) error {
-				if !m.Folders[folder].Deleted {
+				if e != nil {
+					if !serializationFailure(e) {
+						d.add(e)
+					}
 					return nil
 				}
-				for pid, row := range m.Files[folder] {
-					if row.BlobID != "" {
-						m.Garbage[folder+"/"+row.BlobID] = Garbage{FolderID: folder, BlobID: row.BlobID, Owner: m.Folders[folder].Folder.Owner, Size: rowBytes(row)}
-					}
-					delete(m.Files[folder], pid)
+				if !retired {
+					return nil
 				}
-				return nil
-			})
-			if phase.Err() != nil && e != nil {
-				return e
 			}
-			if e != nil {
-				if !serializationFailure(e) {
-					d.add(e)
-				}
+			if !full {
 				return nil
 			}
 		}
-		return nil
 	})
 }
 
-func (s *Server) sweepDeletedFolders(phase context.Context, c *cursor[string], each func(string) error) error {
+func (s *Server) sweepDeletedFolders(phase context.Context, c *cursor[string], each func(deletedFolder) error) error {
 	return sweep(phase, c,
-		func(after, until string) ([]string, error) {
+		func(after, until string) ([]deletedFolder, error) {
 			return s.Meta.deletedFolders(phase, after, until, maintenanceBatch)
 		},
-		func(id string) string { return id },
-		func(page []string) error {
-			for _, folder := range page {
+		func(f deletedFolder) string { return f.id },
+		func(page []deletedFolder) error {
+			for _, f := range page {
 				if phase.Err() != nil {
 					return errPhaseOver
 				}
 				// A folder that keeps failing must not stop the next pass here.
-				c.set(folder)
-				if e := each(folder); e != nil {
+				c.set(f.id)
+				if e := each(f); e != nil {
 					return e
 				}
 			}
@@ -325,26 +395,27 @@ func (s *Server) sweepDeletedFolders(phase context.Context, c *cursor[string], e
 		})
 }
 
-// collectGarbage walks the garbage primary key. A row stays charged until its
+// collectGarbage walks due garbage by (due, id). A row stays charged until its
 // blob is deleted.
 func (s *Server) collectGarbage(phase, ctx context.Context, d *deletePass) error {
+	now := s.now().UnixNano()
 	return sweep(phase, &s.cursors.garbage,
-		func(after, until string) ([]string, error) {
+		func(after, until dueKey) ([]dueKey, error) {
 			limit := s.Meta.garbageBatch()
 			if _, postgres := s.Meta.(*PostgresMetaStore); !postgres {
 				if _, ok := s.Blobs.(BlobBatchDeleteStore); ok {
 					limit = min(limit, 64)
 				}
 			}
-			return s.Meta.garbagePage(phase, after, until, limit)
+			return s.Meta.garbagePage(phase, now, after, until, limit)
 		},
-		func(id string) string { return id },
-		func(page []string) error {
+		func(k dueKey) dueKey { return k },
+		func(page []dueKey) error {
 			for len(page) > 0 {
 				if d.paused || phase.Err() != nil {
 					return errPhaseOver
 				}
-				folder, blob, _ := strings.Cut(page[0], "/")
+				folder, blob, _ := strings.Cut(page[0].id, "/")
 				if !validID(folder) || !validID(blob) {
 					d.add(ErrInvalid)
 					page = page[1:]
@@ -352,7 +423,7 @@ func (s *Server) collectGarbage(phase, ctx context.Context, d *deletePass) error
 				}
 				n := 1
 				for n < len(page) {
-					if next, blob, _ := strings.Cut(page[n], "/"); next != folder || !validID(blob) {
+					if next, blob, _ := strings.Cut(page[n].id, "/"); next != folder || !validID(blob) {
 						break
 					}
 					n++
@@ -374,11 +445,15 @@ func (s *Server) collectGarbage(phase, ctx context.Context, d *deletePass) error
 // checked there, and the lease immediately before each delete. Nothing
 // names a blob again once it is garbage, and a lock taken to read would end
 // before the first delete, so the read takes none.
-func (s *Server) collectGarbageBatch(phase, ctx context.Context, folder string, keys []string, d *deletePass) error {
+func (s *Server) collectGarbageBatch(phase, ctx context.Context, folder string, entries []dueKey, d *deletePass) error {
+	keys := make([]string, len(entries))
+	for i, entry := range entries {
+		keys[i] = entry.id
+	}
 	confirmed, e := s.Meta.unreferencedGarbage(phase, folder, keys)
 	if e != nil {
 		// A batch that keeps failing must not hold up the rest of the backlog.
-		s.cursors.garbage.set(keys[len(keys)-1])
+		s.cursors.garbage.set(entries[len(entries)-1])
 		if phase.Err() != nil {
 			return e
 		}
@@ -390,20 +465,21 @@ func (s *Server) collectGarbageBatch(phase, ctx context.Context, folder string, 
 	drop := []string{}
 	batch, useBatch := s.Blobs.(BlobBatchDeleteStore)
 	var ids []string
-	for _, key := range keys {
+	for _, entry := range entries {
 		if d.paused || phase.Err() != nil {
 			break
 		}
-		s.cursors.garbage.set(key)
-		g, ok := confirmed[key]
-		if !ok || s.garbageHeld(g) {
+		s.cursors.garbage.set(entry)
+		key := entry.id
+		due, ok := confirmed[key]
+		if !ok || due > s.now().UnixNano() || s.wakes.live(key) {
 			continue
 		}
 		if useBatch {
 			ids = append(ids, key[33:])
 			continue
 		}
-		if d.remove(phase, func(c context.Context) error { return s.Blobs.Delete(c, folder, key[33:]) }) {
+		if d.removed(phase, s.Blobs.Delete(phase, folder, key[33:])) {
 			drop = append(drop, key)
 		}
 	}
@@ -484,10 +560,8 @@ func (s *Server) collectTombstones(phase, ctx context.Context, d *deletePass) er
 						break
 					}
 					s.cursors.tombstones.set(t.tombstoneKey)
-					if !d.remove(phase, func(c context.Context) error {
-						_, e := bounded(c, s, func(c context.Context) (struct{}, error) { return struct{}{}, s.Blobs.Delete(c, t.folder, t.blob) })
-						return e
-					}) {
+					_, deleteErr := bounded(phase, s.deleteHooks, func(c context.Context) (struct{}, error) { return struct{}{}, s.Blobs.Delete(c, t.folder, t.blob) })
+					if !d.removed(phase, deleteErr) {
 						continue
 					}
 					if collected[t.folder] == nil {
@@ -496,12 +570,12 @@ func (s *Server) collectTombstones(phase, ctx context.Context, d *deletePass) er
 					collected[t.folder][t.path] = t.blob
 				}
 			}
-			for folder, blobs := range collected {
-				paths := []string{}
+			settleFolder := func(folder string, blobs map[string]string) error {
+				paths := make([]string, 0, len(blobs))
 				for pid := range blobs {
 					paths = append(paths, pid)
 				}
-				e := s.settle(ctx, func(ctx context.Context) error {
+				return s.settle(ctx, func(ctx context.Context) error {
 					return s.Meta.Transaction(maintenanceScope(ctx, folder, paths, []string{}, []string{}), func(m *Metadata) error {
 						for pid, blob := range blobs {
 							current, ok := m.Files[folder][pid]
@@ -515,9 +589,39 @@ func (s *Server) collectTombstones(phase, ctx context.Context, d *deletePass) er
 						return nil
 					})
 				})
-				if e != nil && !serializationFailure(e) {
-					d.add(e)
+			}
+			if len(collected) == 1 {
+				for folder, blobs := range collected {
+					if e := settleFolder(folder, blobs); e != nil && !serializationFailure(e) {
+						d.add(e)
+					}
 				}
+			} else if len(collected) > 1 {
+				type settleJob struct {
+					folder string
+					blobs  map[string]string
+				}
+				jobs := make(chan settleJob, len(collected))
+				for folder, blobs := range collected {
+					jobs <- settleJob{folder: folder, blobs: blobs}
+				}
+				close(jobs)
+				var mu sync.Mutex
+				var wg sync.WaitGroup
+				for range min(8, len(collected)) {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for j := range jobs {
+							if e := settleFolder(j.folder, j.blobs); e != nil && !serializationFailure(e) {
+								mu.Lock()
+								d.add(e)
+								mu.Unlock()
+							}
+						}
+					}()
+				}
+				wg.Wait()
 			}
 			if d.paused || phase.Err() != nil {
 				return errPhaseOver
@@ -550,7 +654,7 @@ func (s *Server) deleteTombstonePage(phase context.Context, batch BlobBatchDelet
 			ids = append(ids, id)
 		}
 		attempted[folder] = true
-		deleted, err := bounded(phase, s, func(ctx context.Context) ([]string, error) {
+		deleted, err := bounded(phase, s.deleteHooks, func(ctx context.Context) ([]string, error) {
 			return batch.DeleteBlobs(ctx, folder, ids)
 		})
 		for _, id := range deleted {
@@ -585,23 +689,29 @@ func (s *Server) deleteTombstonePage(phase context.Context, batch BlobBatchDelet
 
 // removeDeletedFolders drops the records of deleted folders nothing is left of.
 func (s *Server) removeDeletedFolders(phase, ctx context.Context, d *deletePass) error {
-	return s.sweepDeletedFolders(phase, &s.cursors.removals, func(folder string) error {
+	return s.sweepDeletedFolders(phase, &s.cursors.removals, func(f deletedFolder) error {
 		if d.paused {
 			return errPhaseOver
 		}
-		// The packed snapshot is derived and uncharged. It goes before the
-		// folder record, which is what keeps this cleanup scheduled.
-		if !d.remove(phase, func(c context.Context) error { return s.deleteSnapshot(c, folder) }) {
+		if f.FileUsage.Rows != 0 || f.TransferUsage.GarbageRows != 0 || f.TransferUsage.ReservedRows != 0 {
 			return nil
 		}
-		e := s.Meta.Transaction(maintenanceScope(phase, folder, []string{}, []string{}, []string{}), func(m *Metadata) error {
-			f, ok := m.Folders[folder]
-			if !ok || !f.Deleted {
+		// The packed snapshot is derived and uncharged. It goes before the
+		// folder record, which is what keeps this cleanup scheduled.
+		// A publisher still holds the folder guard. Keep cleanup scheduled
+		// until its Put finishes, even if the publisher crashes.
+		snapshotErr := s.deleteSnapshot(phase, f.id)
+		if errors.Is(snapshotErr, errNoSnapshot) || !d.removed(phase, snapshotErr) {
+			return nil
+		}
+		e := s.Meta.Transaction(maintenanceScope(phase, f.id, []string{}, []string{}, []string{}), func(m *Metadata) error {
+			cur, ok := m.Folders[f.id]
+			if !ok || !cur.Deleted {
 				return nil
 			}
-			u := usage(m, folder)
+			u := usage(m, f.id)
 			if u.Rows == 0 && u.GarbageRows == 0 && u.ReservedRows == 0 {
-				delete(m.Folders, folder)
+				delete(m.Folders, f.id)
 			}
 			return nil
 		})

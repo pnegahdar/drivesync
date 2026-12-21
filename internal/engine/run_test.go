@@ -91,9 +91,9 @@ func TestRunAdmissionSharedAcrossAuthorities(t *testing.T) {
 	go func() { done <- s.Run(ctx, time.Second) }()
 	deadline := time.Now().Add(time.Second)
 	for {
-		s.wakes.mu.Lock()
-		running := s.wakes.running
-		s.wakes.mu.Unlock()
+		s.wakes.pubs.mu.Lock()
+		running := s.wakes.pubs.running
+		s.wakes.pubs.mu.Unlock()
 		if running {
 			break
 		}

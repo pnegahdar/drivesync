@@ -66,7 +66,8 @@ func filled(b byte) (h [32]byte, blob [16]byte) {
 func sampleEntries() []IndexEntry {
 	h, blob := filled(7)
 	return []IndexEntry{
-		{Path: "a.txt", Local: "a.txt", Hash: h, Version: 3, Size: 12, Mode: 0644, Dev: 1, Inode: 2},
+		{Path: "a.txt", Local: "a.txt", Hash: h, Version: 3, Size: 12, Mode: 0644, Dev: 1, Inode: 2, Mtime: 1700000000123456789, Ctime: 1700000000987654321},
+		{Path: "pre-epoch.txt", Local: "pre-epoch.txt", Hash: h, Version: 2, Size: 4, Mode: 0600, Inode: 99, Mtime: -86400000000000, Ctime: 0},
 		{Path: "docs", Local: "docs", Directory: true, Version: 1, Mode: 0755, Dev: 16777220, Inode: math.MaxUint64},
 		{Path: "docs/remote.bin", Local: "docs/remote.bin", Hash: h, Blob: blob, Version: math.MaxUint64, Size: math.MaxInt64, Mode: math.MaxUint32, Placeholder: true, RemoteOnly: true},
 		{Path: "docs/deep/x/y/placeholder", Local: "docs/deep/x/y/placeholder (case conflict 0123).txt", Hash: h, Blob: blob, Version: 9, Size: 1, Mode: 0600, Placeholder: true, Dev: 5, Inode: 6},
@@ -137,8 +138,12 @@ func TestIndexCodecRejectsInvalid(t *testing.T) {
 		"mode overflow":    binary.AppendUvarint(append(header(0), 1, 2), math.MaxUint32+1),
 		"zero hash":        base(entryHash, make([]byte, 32)...),
 		"zero blob":        base(entryBlob, make([]byte, 16)...),
-		"zero identity":    base(entryDevice, 0, 0),
-		"short hash":       base(entryHash, 1, 2),
+		"zero identity":      base(entryDevice, 0, 0),
+		"zero signature":     base(entrySignature, 0, 0),
+		"short signature":    base(entrySignature, 2),
+		"overlong signature": base(entrySignature, 0x82, 0x00, 2),
+		"overflow signature": base(entrySignature, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 2),
+		"short hash":         base(entryHash, 1, 2),
 		"alias is path":    base(entryLocal, 1, 'p'),
 		"alias traversal":  base(entryLocal, 4, '.', '.', '/', 'x'),
 		"alias reserved":   base(entryLocal, 10, '.', 'd', 'r', 'i', 'v', 'e', 's', 'y', 'n', 'c'),

@@ -332,7 +332,7 @@ func TestReplicaUploadBatchLimits(t *testing.T) {
 		files, bytes int
 		want         []int
 	}{
-		{"mutations", 17, ChunkSize + 1, []int{16, 1}},
+		{"mutations", 257, ChunkSize + 1, []int{256, 1}},
 		{"sealed bytes", 3, 12 << 20, []int{2, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

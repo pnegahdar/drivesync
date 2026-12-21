@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -19,8 +20,10 @@ import (
 )
 
 // DRIVESYNC_INDEX_MEASURE=1 reports replica index disk and heap costs for
-// realistic remote-only paths. It only uses Attach, Sync, Close, Status, and
-// SQLite introspection, so it runs unchanged across index representations.
+// realistic remote-only paths. The heap measurement includes the whole
+// attached replica and samples it again after one sync pass. It only uses
+// Attach, Sync, Close, Status, and SQLite introspection, so it runs unchanged
+// across index representations.
 // DRIVESYNC_INDEX_MEASURE_DISK and DRIVESYNC_INDEX_MEASURE_MEMORY override
 // the 10,000 and 100,000 file counts.
 func TestIndexMeasure(t *testing.T) {
@@ -42,7 +45,7 @@ func TestIndexMeasure(t *testing.T) {
 		f, k := folderFor(t, s.Client(owner), Limits{})
 		dirs := seedMeasureRows(t, s, f, k, files)
 		d := t.TempDir()
-		c := &lazyCounter{Client: s.Client(owner)}
+		c := &indexMeasureClient{lazyCounter{Client: s.Client(owner)}}
 		start := time.Now()
 		r := attachMeasure(t, c, f, k, d)
 		if e := r.Sync(syncCtx); e != nil {
@@ -64,7 +67,7 @@ func TestIndexMeasure(t *testing.T) {
 		empty, emptyKey := folderFor(t, s.Client(owner), Limits{})
 		dirs := seedMeasureRows(t, s, f, k, files)
 		full, blank := t.TempDir(), t.TempDir()
-		c := &lazyCounter{Client: s.Client(owner)}
+		c := &indexMeasureClient{lazyCounter{Client: s.Client(owner)}}
 		// Persist both indexes, then drop every Replica, Delta, and seed slice
 		// before measuring a cold Attach that only loads the stored index.
 		for _, p := range []struct {
@@ -87,46 +90,69 @@ func TestIndexMeasure(t *testing.T) {
 			}
 		}
 		reportIndexDisk(t, filepath.Join(full, "state"), files)
-		measure := func(f Folder, k FolderKey, dir string) (live, sys, garbage int64, mallocs uint64, took time.Duration, status Status) {
-			settleHeap()
-			var before, after, released runtime.MemStats
-			runtime.ReadMemStats(&before)
-			start := time.Now()
-			r := attachMeasure(t, c, f, k, dir)
-			took = time.Since(start)
-			settleHeap()
-			runtime.ReadMemStats(&after)
-			status = r.Status()
-			runtime.KeepAlive(r)
-			if e := r.Close(); e != nil {
-				t.Fatal(e)
+		measure := func(label string, f Folder, k FolderKey, dir string, wantFiles int) (attachHeap, passHeap int64) {
+			var attached, synced [3]int64
+			for i := range attached {
+				settleHeap()
+				var before, afterAttach, afterSync, released runtime.MemStats
+				runtime.ReadMemStats(&before)
+				start := time.Now()
+				r := attachMeasure(t, c, f, k, dir)
+				load := time.Since(start)
+				settleHeap()
+				runtime.ReadMemStats(&afterAttach)
+				if e := r.Sync(syncCtx); e != nil {
+					r.Close()
+					t.Fatal(e)
+				}
+				settleHeap()
+				runtime.ReadMemStats(&afterSync)
+				st := r.Status()
+				if e := r.Close(); e != nil {
+					t.Fatal(e)
+				}
+				settleHeap()
+				runtime.ReadMemStats(&released)
+				if st.Placeholders < int64(wantFiles) || len(st.Errors) != 0 || len(st.Quarantined) != 0 {
+					t.Fatalf("%s replica after sync: want at least %d placeholders, got %+v", label, wantFiles, st)
+				}
+				attached[i] = int64(afterAttach.HeapAlloc) - int64(before.HeapAlloc)
+				synced[i] = int64(afterSync.HeapAlloc) - int64(before.HeapAlloc)
+				t.Logf("%s #%d: attach_heap=%+d post_sync_heap=%+d released_heap=%+d attach_sys=%+d attach_transient=%d attach_mallocs=%d load=%s placeholders=%d",
+					label, i+1, attached[i], synced[i], int64(released.HeapAlloc)-int64(before.HeapAlloc),
+					int64(afterAttach.Sys)-int64(before.Sys), int64(afterAttach.TotalAlloc-before.TotalAlloc)-attached[i],
+					afterAttach.Mallocs-before.Mallocs, load, st.Placeholders)
 			}
-			r = nil
-			settleHeap()
-			runtime.ReadMemStats(&released)
-			live = int64(after.HeapAlloc) - int64(before.HeapAlloc)
-			sys = int64(after.Sys) - int64(before.Sys)
-			garbage = int64(after.TotalAlloc-before.TotalAlloc) - live
-			mallocs = after.Mallocs - before.Mallocs
-			t.Logf("  heap before=%d attached=%d released=%d (released-before=%+d)", before.HeapAlloc, after.HeapAlloc, released.HeapAlloc, int64(released.HeapAlloc)-int64(before.HeapAlloc))
-			return
+			return median(attached[:]), median(synced[:])
 		}
-		var emptyLive []int64
-		for i := 0; i < 3; i++ {
-			live, sys, garbage, mallocs, took, _ := measure(empty, emptyKey, blank)
-			emptyLive = append(emptyLive, live)
-			t.Logf("empty attach #%d: live_heap=%+d sys=%+d transient=%d mallocs=%d load=%s", i+1, live, sys, garbage, mallocs, took)
+		emptyAttach, emptySync := measure("empty", empty, emptyKey, blank, 0)
+		fullAttach, fullSync := measure("full", f, k, full, files)
+		report := func(phase string, empty, full int64) {
+			net := full - empty
+			entries := files + dirs
+			t.Logf("median live heap after %s: empty=%d full=%d net=%d -> %.1f B/file, %.1f B/entry (files+dirs=%d)",
+				phase, empty, full, net, float64(net)/float64(files), float64(net)/float64(entries), entries)
 		}
-		var fullLive []int64
-		for i := 0; i < 3; i++ {
-			live, sys, garbage, mallocs, took, st := measure(f, k, full)
-			fullLive = append(fullLive, live)
-			t.Logf("full attach #%d: live_heap=%+d sys=%+d transient=%d mallocs=%d load=%s placeholders=%d", i+1, live, sys, garbage, mallocs, took, st.Placeholders)
-		}
-		base, got := median(emptyLive), median(fullLive)
-		entries := files + dirs
-		t.Logf("median live heap: empty=%d full=%d net=%d -> %.1f B/file, %.1f B/entry (files+dirs=%d)", base, got, got-base, float64(got-base)/float64(files), float64(got-base)/float64(entries), entries)
+		report("Attach", emptyAttach, fullAttach)
+		report("Attach + Sync", emptySync, fullSync)
 	})
+}
+
+type indexMeasureClient struct{ lazyCounter }
+
+// Preserve optional paging through the counting wrapper so setup and sync use
+// the same pull path as an unwrapped client.
+func (c *indexMeasureClient) ChangesPages(ctx context.Context, folder string, after uint64, fn func(Delta) error) error {
+	if paged, ok := c.Client.(interface {
+		ChangesPages(context.Context, string, uint64, func(Delta) error) error
+	}); ok {
+		return paged.ChangesPages(ctx, folder, after, fn)
+	}
+	delta, err := c.Client.Changes(ctx, folder, after)
+	if err != nil {
+		return err
+	}
+	return fn(delta)
 }
 
 func attachMeasure(t testing.TB, c Client, f Folder, k FolderKey, d string) *Replica {
@@ -166,33 +192,32 @@ func seedMeasureRows(t testing.TB, s *Server, f Folder, k FolderKey, files int) 
 			dirs[q] = true
 		}
 	}
+	// Build the fixture before opening the transaction. Sealing 100,000
+	// rows under the race detector can exceed PostgreSQL's idle limit.
+	rows := make(map[string]Row, files+len(dirs))
+	add := func(meta FileMetadata) {
+		pid, e := PathID(k, f.ID, meta.Path)
+		if e != nil {
+			t.Fatal(e)
+		}
+		sealed, e := SealMetadata(k, f.ID, pid, meta)
+		if e != nil {
+			t.Fatal(e)
+		}
+		rows[pid] = Row{FolderID: f.ID, PathID: pid, BlobID: meta.BlobID, Metadata: sealed, Version: 1, SealedSize: SealedSize(meta.Size)}
+	}
+	for p := range dirs {
+		add(FileMetadata{Path: p, BlobID: randomID(), Hash: "directory", Mode: 0755, Directory: true})
+	}
+	var h [32]byte
+	for i := 0; i < files; i++ {
+		if _, e := rand.Read(h[:]); e != nil {
+			t.Fatal(e)
+		}
+		add(FileMetadata{Path: measurePath(i), BlobID: randomID(), Hash: hex.EncodeToString(h[:]), Size: 40000 + int64(i*7919%4000000), Mode: 0644})
+	}
 	e := s.Meta.Transaction(context.Background(), func(m *Metadata) error {
-		add := func(meta FileMetadata) error {
-			pid, e := PathID(k, f.ID, meta.Path)
-			if e != nil {
-				return e
-			}
-			sealed, e := SealMetadata(k, f.ID, pid, meta)
-			if e != nil {
-				return e
-			}
-			m.Files[f.ID][pid] = Row{FolderID: f.ID, PathID: pid, BlobID: meta.BlobID, Metadata: sealed, Version: 1, SealedSize: SealedSize(meta.Size)}
-			return nil
-		}
-		for p := range dirs {
-			if e := add(FileMetadata{Path: p, BlobID: randomID(), Hash: "directory", Mode: 0755, Directory: true}); e != nil {
-				return e
-			}
-		}
-		var h [32]byte
-		for i := 0; i < files; i++ {
-			if _, e := rand.Read(h[:]); e != nil {
-				return e
-			}
-			if e := add(FileMetadata{Path: measurePath(i), BlobID: randomID(), Hash: hex.EncodeToString(h[:]), Size: 40000 + int64(i*7919%4000000), Mode: 0644}); e != nil {
-				return e
-			}
-		}
+		maps.Copy(m.Files[f.ID], rows)
 		folder := m.Folders[f.ID]
 		folder.Folder.Version = 1
 		m.Folders[f.ID] = folder
@@ -204,7 +229,7 @@ func seedMeasureRows(t testing.TB, s *Server, f Folder, k FolderKey, files int) 
 	return len(dirs)
 }
 
-func checkRemoteOnly(t testing.TB, r *Replica, c *lazyCounter, d string) {
+func checkRemoteOnly(t testing.TB, r *Replica, c *indexMeasureClient, d string) {
 	t.Helper()
 	regular, folders := 0, 0
 	e := filepath.WalkDir(filepath.Join(d, "files"), func(p string, entry fs.DirEntry, e error) error {

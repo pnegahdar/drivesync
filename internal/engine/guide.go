@@ -61,18 +61,10 @@ func (r *Replica) refreshGuides() error {
 	if !r.guidesDirty {
 		return nil
 	}
-	remaining := map[string]bool{}
-	for p := range r.remoteOnlyPaths {
-		for parent := path.Dir(p); ; parent = path.Dir(parent) {
-			remaining[parent] = true
-			if parent == "." {
-				break
-			}
-		}
-	}
 	changed := false
 	for parent := range r.collapsed {
-		if !remaining[parent] {
+		r.compared++
+		if r.dirRemoteOnlyBelow(parent) == 0 {
 			delete(r.collapsed, parent)
 			changed = true
 		}
@@ -82,38 +74,39 @@ func (r *Replica) refreshGuides() error {
 			return e
 		}
 	}
+	if !r.opts.OnDemand || r.opts.GuideName == "" || r.opts.Guide == "" {
+		r.guidesDirty = false
+		return nil
+	}
 	var old []string
 	var saved string
 	_ = r.db.QueryRow("SELECT value FROM config WHERE key='guides'").Scan(&saved)
 	if saved != "" && json.Unmarshal([]byte(saved), &old) != nil {
 		return ErrInvalid
 	}
-	want := map[string]string{}
-	if r.opts.OnDemand && r.opts.GuideName != "" && r.opts.Guide != "" {
-		want[path.Join(".", r.opts.GuideName)] = "."
-		for p := range r.collapsed {
-			if p == "." {
-				continue
-			}
-			local := p
-			if i, ok := r.index[p]; ok {
-				if i.Deleted || i.RemoteOnly {
-					continue
-				}
-				local = i.Local
-			}
-			info, e := r.root.Lstat(local)
-			if errors.Is(e, os.ErrNotExist) {
-				continue
-			}
-			if e != nil {
-				return e
-			}
-			if !info.IsDir() {
-				continue
-			}
-			want[path.Join(local, r.opts.GuideName)] = p
+	want := map[string]string{path.Join(".", r.opts.GuideName): "."}
+	for p := range r.collapsed {
+		if p == "." {
+			continue
 		}
+		local := p
+		if i, ok := r.index[p]; ok {
+			if i.Deleted || i.RemoteOnly {
+				continue
+			}
+			local = i.Local
+		}
+		info, e := r.root.Lstat(local)
+		if errors.Is(e, os.ErrNotExist) {
+			continue
+		}
+		if e != nil {
+			return e
+		}
+		if !info.IsDir() {
+			continue
+		}
+		want[path.Join(local, r.opts.GuideName)] = p
 	}
 	for _, local := range old {
 		if _, keep := want[local]; keep {
@@ -132,25 +125,28 @@ func (r *Replica) refreshGuides() error {
 	// Aggregate each unfetched file into its ancestor summaries in one pass.
 	totals := map[string]guideTotal{}
 	children := map[string]map[string]bool{}
-	for p := range r.placeholderPaths {
-		i := r.index[p]
-		if i.Directory && !i.RemoteOnly {
-			continue
-		}
-		files := int64(1)
-		if i.Directory {
-			files = 0
-		}
-		for child := p; child != "."; child = path.Dir(child) {
-			parent := path.Dir(child)
-			if children[parent] == nil {
-				children[parent] = map[string]bool{}
+	for _, set := range []map[string]struct{}{r.placeholderPaths, r.remoteOnlyPaths} {
+		for p := range set {
+			r.compared++
+			i := r.index[p]
+			if i.Directory && !i.RemoteOnly {
+				continue
 			}
-			children[parent][child] = true
-			t := totals[child]
-			t.files += files
-			t.bytes += i.Size
-			totals[child] = t
+			files := int64(1)
+			if i.Directory {
+				files = 0
+			}
+			for child := p; child != "."; child = path.Dir(child) {
+				parent := path.Dir(child)
+				if children[parent] == nil {
+					children[parent] = map[string]bool{}
+				}
+				children[parent][child] = true
+				t := totals[child]
+				t.files += files
+				t.bytes += i.Size
+				totals[child] = t
+			}
 		}
 	}
 	paths := make([]string, 0, len(want))

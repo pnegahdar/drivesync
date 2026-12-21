@@ -61,9 +61,6 @@ func (c *HTTPClient) Wait(ctx context.Context, id string, after uint64) (uint64,
 	}
 	w := &httpWait{after: after, result: make(chan waitResult, 1)}
 	if h.waiters[id] == nil {
-		if h.flights[id] == nil {
-			h.cancelPartialFlights()
-		}
 		h.waiters[id] = make(map[*httpWait]struct{})
 	}
 	h.waiters[id][w] = struct{}{}
@@ -158,19 +155,6 @@ func (h *waitHub) cancelFlights() {
 	}
 }
 
-// Full requests already carry as many folders as the server accepts. A
-// partial request can share the upcoming gather window with a new folder.
-func (h *waitHub) cancelPartialFlights() {
-	for _, flight := range h.flights {
-		if len(flight.folders) < maxWaitFolders {
-			flight.cancel()
-			for id := range flight.folders {
-				delete(h.flights, id)
-			}
-		}
-	}
-}
-
 func (h *waitHub) dispatch(c *HTTPClient) {
 	var waits []FolderWait
 	var flight *waitFlight
@@ -229,15 +213,33 @@ func (h *waitHub) poll(c *HTTPClient, ctx context.Context, flight *waitFlight, w
 	for _, v := range out.Versions {
 		versions[v.Folder] = v
 	}
+	emptyPoll := err == nil && len(out.Versions) == 0
 	for _, wait := range waits {
 		delete(h.flights, wait.Folder)
-		v := versions[wait.Folder]
+		v, reported := versions[wait.Folder]
+		if err == nil && !emptyPoll && !reported {
+			continue
+		}
 		version, resultErr := v.Version, err
 		if err == nil {
 			resultErr = decodeError(v.Error)
-			if v.Folder == "" {
+			if emptyPoll {
 				version = wait.After
 			}
+		}
+		if err == nil && reported {
+			for w := range h.waiters[wait.Folder] {
+				result := waitResult{version, resultErr}
+				if result.err == nil && w.after > version {
+					result = waitResult{err: ErrInvalid}
+				}
+				if result.err == nil && version <= w.after {
+					continue
+				}
+				w.result <- result
+				h.remove(wait.Folder, w)
+			}
+			continue
 		}
 		for _, w := range flight.folders[wait.Folder] {
 			// This folder was polled at its earliest cursor. The reply also

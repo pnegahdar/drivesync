@@ -16,10 +16,12 @@ type fileSignature struct {
 	mtime, ctime int64
 }
 
-type scanHash struct {
+type pendingHash struct {
 	sig  fileSignature
-	hash string
+	hash [32]byte
 }
+
+var openLocal = openLocalRoot
 
 func (s fileSignature) settledBefore(t time.Time) bool {
 	limit := t.Add(-scanSettle).UnixNano()

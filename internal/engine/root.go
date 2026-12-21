@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"syscall"
 
@@ -47,22 +47,13 @@ func identifyRoot(dir string) (rootIdentity, error) {
 	if e != nil || !info.IsDir() {
 		return id, fmt.Errorf("root is not a real directory: %w", ErrInvalid)
 	}
-	v := reflect.Indirect(reflect.ValueOf(info.Sys()))
-	if v.IsValid() && v.Kind() == reflect.Struct {
-		for name, dst := range map[string]*uint64{"Ino": &id.Inode, "Dev": &id.Device} {
-			field := v.FieldByName(name)
-			if field.IsValid() && field.CanUint() {
-				*dst = field.Uint()
-			} else if field.IsValid() && field.CanInt() {
-				*dst = uint64(field.Int())
-			}
-		}
-	}
+	id.Inode = inodeOf(info)
+	id.Device = device(info)
 	return id, nil
 }
 
 // Markers survive Close: nesting remains unsafe while state exists elsewhere.
-func checkAttachments(ctx context.Context, dir, folder string) error {
+func checkAttachments(ctx context.Context, dir, folder string, walk bool, rules *ignoreRules) error {
 	for p := filepath.Dir(dir); ; p = filepath.Dir(p) {
 		if _, e := os.Lstat(filepath.Join(p, rootMarker)); e == nil {
 			return fmt.Errorf("nested attachment: %w", ErrInvalid)
@@ -76,6 +67,25 @@ func checkAttachments(ctx context.Context, dir, folder string) error {
 	rootInfo, e := os.Lstat(dir)
 	if e != nil {
 		return e
+	}
+	if _, e := os.Lstat(filepath.Join(dir, stateMarker)); e == nil {
+		return fmt.Errorf("attachment contains another root: %w", ErrInvalid)
+	} else if !errors.Is(e, os.ErrNotExist) {
+		return e
+	}
+	if _, e := os.Lstat(filepath.Join(dir, rootMarker)); e == nil {
+		id, ie := identifyRoot(dir)
+		if ie != nil {
+			return ie
+		}
+		if id.Folder != folder {
+			return fmt.Errorf("root belongs to another folder: %w", ErrInvalid)
+		}
+	} else if !errors.Is(e, os.ErrNotExist) {
+		return e
+	}
+	if !walk {
+		return nil
 	}
 	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, e error) error {
 		if ce := ctx.Err(); ce != nil {
@@ -92,6 +102,9 @@ func checkAttachments(ctx context.Context, dir, folder string) error {
 			if err != nil || device(info) != device(rootInfo) {
 				return filepath.SkipDir
 			}
+			if rel, err := filepath.Rel(dir, p); err == nil && rules != nil && !strings.HasPrefix(strings.ToLower(d.Name()), ".drivesync") && rules.ignoreOne(filepath.ToSlash(rel), true) {
+				return filepath.SkipDir
+			}
 		}
 		if d.Name() != rootMarker && d.Name() != stateMarker {
 			return nil
@@ -99,15 +112,52 @@ func checkAttachments(ctx context.Context, dir, folder string) error {
 		if filepath.Dir(p) != dir {
 			return fmt.Errorf("attachment contains another root: %w", ErrInvalid)
 		}
-		id, e := identifyRoot(dir)
-		if e != nil {
-			return e
-		}
-		if id.Folder != folder {
-			return fmt.Errorf("root belongs to another folder: %w", ErrInvalid)
-		}
 		return nil
 	})
+}
+
+func attachmentIgnoreRules(dir string, extra []string, guide string) *ignoreRules {
+	patterns := append([]string(nil), extra...)
+	ignorePath := filepath.Join(dir, ".drivesyncignore")
+	if info, e := os.Lstat(ignorePath); e == nil && info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+		if f, e := os.Open(ignorePath); e == nil {
+			b, re := io.ReadAll(io.LimitReader(f, 64*1024))
+			f.Close()
+			if re == nil {
+				patterns = append(patterns, strings.Split(string(b), "\n")...)
+			}
+		}
+	}
+	return compileIgnoreRules(patterns, guide)
+}
+
+func hasBoundState(dir, folder, state string) bool {
+	id, e := identifyRoot(dir)
+	if e != nil || id.Folder != folder {
+		return false
+	}
+	if state == "" {
+		cache, e := os.UserCacheDir()
+		if e != nil {
+			return false
+		}
+		sum := blake3.Sum256([]byte(dir))
+		state = filepath.Join(cache, "drivesync", folder, fmt.Sprintf("%x", sum[:16]))
+	}
+	state, e = filepath.Abs(state)
+	if e != nil {
+		return false
+	}
+	state, e = filepath.EvalSymlinks(state)
+	if e != nil {
+		return false
+	}
+	b, e := os.ReadFile(filepath.Join(state, stateMarker))
+	if e != nil || string(b) != folder+"/"+dir {
+		return false
+	}
+	_, e = os.Lstat(filepath.Join(state, "index.sqlite"))
+	return e == nil
 }
 
 func prepareState(dir, folder, state string) (string, error) {
@@ -353,14 +403,11 @@ func inodeOf(info os.FileInfo) uint64 {
 	if info == nil || info.Sys() == nil {
 		return 0
 	}
-	v := reflect.Indirect(reflect.ValueOf(info.Sys()))
-	if v.IsValid() && v.Kind() == reflect.Struct {
-		if f := v.FieldByName("Ino"); f.IsValid() && f.CanUint() {
-			return f.Uint()
-		}
-		if f := v.FieldByName("Ino"); f.IsValid() && f.CanInt() {
-			return uint64(f.Int())
-		}
+	switch s := info.Sys().(type) {
+	case *syscall.Stat_t:
+		return uint64(s.Ino)
+	case syscall.Stat_t:
+		return uint64(s.Ino)
 	}
 	return 0
 }
@@ -373,7 +420,7 @@ func (r *Replica) deleteSafety(local map[string]LocalFile, changes scanChanges) 
 	presentBytes := changes.bytes
 	// A rename is still present. Keep each unmatched local size so a move of
 	// the tree is not counted as a byte wipe.
-	moved := map[string][]int64{}
+	moved := map[[32]byte][]int64{}
 	patterns := r.patterns()
 	for p, v := range local {
 		r.compared++
@@ -412,10 +459,10 @@ func (r *Replica) deleteSafety(local map[string]LocalFile, changes scanChanges) 
 			presentBytes += v.Size
 			continue
 		}
-		if sizes := moved[entry.hashString()]; len(sizes) > 0 {
+		if sizes := moved[entry.Hash]; len(sizes) > 0 {
 			present++
 			presentBytes += sizes[len(sizes)-1]
-			moved[entry.hashString()] = sizes[:len(sizes)-1]
+			moved[entry.Hash] = sizes[:len(sizes)-1]
 			continue
 		}
 		missing++
@@ -469,16 +516,6 @@ func device(info os.FileInfo) uint64 {
 		return uint64(s.Dev)
 	case syscall.Stat_t:
 		return uint64(s.Dev)
-	}
-	v := reflect.Indirect(reflect.ValueOf(info.Sys()))
-	if v.IsValid() && v.Kind() == reflect.Struct {
-		f := v.FieldByName("Dev")
-		if f.CanUint() {
-			return f.Uint()
-		}
-		if f.CanInt() {
-			return uint64(f.Int())
-		}
 	}
 	return 0
 }
@@ -549,7 +586,7 @@ func (r *Replica) rebindRoot() error {
 		return e
 	}
 	defer release()
-	if e = checkAttachments(context.Background(), r.dir, r.folder); e != nil {
+	if e = checkAttachments(context.Background(), r.dir, r.folder, true, attachmentIgnoreRules(r.dir, r.opts.Ignore, r.opts.GuideName)); e != nil {
 		return e
 	}
 	root, e := os.OpenRoot(r.dir)
@@ -607,7 +644,7 @@ func (r *Replica) rebindRoot() error {
 		}
 	}
 	b, _ := json.Marshal(id)
-	if _, e = tx.Exec("INSERT OR REPLACE INTO config(key,value) VALUES('root',?),('version','0'),('adoption','1'),('baseline-files','0'),('baseline-bytes','0')", string(b)); e != nil {
+	if _, e = tx.Exec("INSERT OR REPLACE INTO config(key,value) VALUES('root',?),('version','0'),('horizon','0'),('adoption','1'),('baseline-files','0'),('baseline-bytes','0')", string(b)); e != nil {
 		return e
 	}
 	if e = tx.Commit(); e != nil {
@@ -623,6 +660,7 @@ func (r *Replica) rebindRoot() error {
 	}
 	r.identity = id
 	r.version = 0
+	r.horizon = 0
 	r.baselineFiles = 0
 	r.baselineBytes = 0
 	r.mu.Lock()
@@ -630,17 +668,19 @@ func (r *Replica) rebindRoot() error {
 	r.status.PlaceholderBytes = 0
 	r.mu.Unlock()
 	r.index = map[string]IndexEntry{}
+	r.pendingHashes = nil
 	r.lastScanned = nil
 	r.remoteOnlyPaths, r.placeholderPaths = nil, nil
+	r.dirs, r.materialized = nil, 0
 	r.awaiting = 0
 	r.byID = map[[32]byte]string{}
 	r.byLocal = map[string]string{}
 	r.byFold = map[string]string{}
-	r.tombstones = map[string]uint64{}
 	r.missingDeferred = map[string]uint64{}
 	r.quarantine = map[string]Row{}
 	r.retryRows = map[string]Row{}
 	r.ignoredRows = map[string]Row{}
+	r.hasPendingDB = false
 	r.adoption = true
 	return nil
 }

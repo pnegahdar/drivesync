@@ -146,62 +146,73 @@ func (r *Replica) Fetch(ctx context.Context, patterns ...string) (FetchResult, e
 	owned := map[string]*fetchFlight{}
 	joined := map[string]*fetchFlight{}
 	matched := make([]bool, len(patterns))
-	for _, i := range r.index {
-		if e = ctx.Err(); e != nil {
-			break // The common cancellation path releases all claims already made.
-		}
-		if i.Deleted {
-			continue
-		}
-		for n, p := range normalized {
-			if entryMatches(i.Path, p) {
-				matched[n] = true
+	if batchErr := r.withPullBatch(ctx, func() error {
+		for _, i := range r.index {
+			if e = ctx.Err(); e != nil {
+				break // The common cancellation path releases all claims already made.
 			}
-		}
-		if !matchesAny(i.Path, normalized) {
-			continue
-		}
-		if i.Directory {
-			if i.RemoteOnly {
-				if r.patterns().ignore(i.Local, true) {
-					result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: "path is ignored"})
-					continue
-				}
-				if e = r.materializeDirectory(i); e != nil {
-					result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: e.Error()})
+			if i.Deleted {
+				continue
+			}
+			for n, p := range normalized {
+				if entryMatches(i.Path, p) {
+					matched[n] = true
 				}
 			}
-			continue
+			if !matchesAny(i.Path, normalized) {
+				continue
+			}
+			if i.Directory {
+				if i.RemoteOnly {
+					if r.patterns().ignore(i.Local, true) {
+						result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: "path is ignored"})
+						continue
+					}
+					if e = r.materializeDirectory(i); e != nil {
+						result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: e.Error()})
+					}
+				}
+				continue
+			}
+			if !i.Placeholder {
+				result.Present++
+				continue
+			}
+			if r.patterns().ignore(i.Local, false) {
+				result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: "path is ignored"})
+				continue
+			}
+			if !r.fetchTargetUnchanged(i, i.Local) {
+				result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: "placeholder was removed or replaced"})
+				continue
+			}
+			row := r.contentRow(i)
+			if q, ok := r.quarantine[row.PathID]; ok && q.Version == i.Version {
+				result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: "remote content quarantined; Retry to try again"})
+				continue
+			}
+			if r.now().Before(r.retryAt[row.PathID]) {
+				result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: "download retry backoff", RetryAt: r.retryAt[row.PathID]})
+				continue
+			}
+			if f, ok := r.fetching[i.Path]; ok {
+				joined[i.Path] = f
+				continue
+			}
+			flight := &fetchFlight{done: make(chan struct{})}
+			r.fetching[i.Path] = flight
+			owned[i.Path] = flight
+			claimed = append(claimed, i)
 		}
-		if !i.Placeholder {
-			result.Present++
-			continue
+		return nil
+	}); batchErr != nil {
+		for p, f := range owned {
+			f.err = batchErr
+			delete(r.fetching, p)
+			close(f.done)
 		}
-		if r.patterns().ignore(i.Local, false) {
-			result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: "path is ignored"})
-			continue
-		}
-		if !r.fetchTargetUnchanged(i, i.Local) {
-			result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: "placeholder was removed or replaced"})
-			continue
-		}
-		row := r.contentRow(i)
-		if q, ok := r.quarantine[row.PathID]; ok && q.Version == i.Version {
-			result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: "remote content quarantined; Retry to try again"})
-			continue
-		}
-		if r.now().Before(r.retryAt[row.PathID]) {
-			result.Failed = append(result.Failed, Rejection{Path: i.Path, Reason: "download retry backoff", RetryAt: r.retryAt[row.PathID]})
-			continue
-		}
-		if f, ok := r.fetching[i.Path]; ok {
-			joined[i.Path] = f
-			continue
-		}
-		flight := &fetchFlight{done: make(chan struct{})}
-		r.fetching[i.Path] = flight
-		owned[i.Path] = flight
-		claimed = append(claimed, i)
+		r.syncMu.Unlock()
+		return result, batchErr
 	}
 	r.syncMu.Unlock()
 	for n, ok := range matched {

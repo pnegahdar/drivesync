@@ -101,6 +101,14 @@ const (
 // coalesced events (MustScanSubDirs, UserDropped, KernelDropped), the root
 // moved (RootChanged) or a path outside the root. Unlike a dropped batch,
 // a terminal run loop calls failed: no more events will arrive.
+func watchRoot(ctx context.Context, dir string, changed func([]watchedPath), failed func(error)) (func(), string, error) {
+	return watchDirectory(ctx, dir, changed, func() {
+		if failed != nil {
+			failed(nil)
+		}
+	})
+}
+
 func watchDirectory(ctx context.Context, dir string, changed func([]watchedPath), failed func()) (func(), string, error) {
 	initMacEvents()
 	if macEvents.err != nil {

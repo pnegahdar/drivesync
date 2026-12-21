@@ -781,23 +781,24 @@ func TestDirectUploadWindowTimeoutPauses(t *testing.T) {
 
 func TestReplicaKeepsPendingUploadsWithinTheirWindow(t *testing.T) {
 	r := &Replica{}
+	hash := [32]byte{1}
 	past, future := time.Now().Add(-time.Second), time.Now().Add(time.Minute)
 	for n := range maxPendingUploads {
-		if !r.keepPending(fmt.Sprint(n), UploadRequest{}, "", Ticket{}, &pendingError{errLost, future}) {
+		if !r.keepPending(fmt.Sprint(n), UploadRequest{}, hash, Ticket{}, &pendingError{errLost, future}) {
 			t.Fatal("refused below the cap", n)
 		}
 	}
-	if r.keepPending("over", UploadRequest{}, "", Ticket{}, &pendingError{errLost, future}) {
+	if r.keepPending("over", UploadRequest{}, hash, Ticket{}, &pendingError{errLost, future}) {
 		t.Fatal("kept beyond the cap")
 	}
 	for p, kept := range r.pendingUploads {
 		kept.until = past
 		r.pendingUploads[p] = kept
 	}
-	if !r.keepPending("fresh", UploadRequest{}, "", Ticket{}, &pendingError{errLost, future}) || len(r.pendingUploads) != 1 {
+	if !r.keepPending("fresh", UploadRequest{}, hash, Ticket{}, &pendingError{errLost, future}) || len(r.pendingUploads) != 1 {
 		t.Fatal("expired entries held the cap", len(r.pendingUploads))
 	}
-	if r.keepPending("lapsed", UploadRequest{}, "", Ticket{}, &pendingError{errLost, past}) || r.keepPending("plain", UploadRequest{}, "", Ticket{}, errLost) {
+	if r.keepPending("lapsed", UploadRequest{}, hash, Ticket{}, &pendingError{errLost, past}) || r.keepPending("plain", UploadRequest{}, hash, Ticket{}, errLost) {
 		t.Fatal("kept a ticket with no standing claim")
 	}
 }

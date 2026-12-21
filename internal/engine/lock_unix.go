@@ -20,7 +20,7 @@ func lockState(path string) (*os.File, error) {
 	return f, nil
 }
 
-func openLocal(root *os.Root, p string) (*os.File, error) {
+func openLocalRoot(root *os.Root, p string) (*os.File, error) {
 	return root.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 }
 

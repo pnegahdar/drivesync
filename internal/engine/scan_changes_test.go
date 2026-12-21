@@ -82,6 +82,7 @@ func TestWatchedChangesMatchWholePass(t *testing.T) {
 		for p, v := range out {
 			v.Blob = [16]byte{}
 			v.Dev, v.Inode = 0, 0
+			v.Mtime, v.Ctime = 0, 0
 			out[p] = v
 		}
 		return out
@@ -244,7 +245,7 @@ func TestWatchedPassVisitCount50K(t *testing.T) {
 	}
 	for p, v := range files {
 		if _, ok := r.index[p]; !ok {
-			r.Remember(IndexEntry{Path: p, Local: v.Local, Hash: indexHash(v.Hash), Size: v.Size, Directory: v.Directory, Mode: v.Mode, Version: 1})
+			r.Remember(IndexEntry{Path: p, Local: v.Local, Hash: v.Hash, Size: v.Size, Directory: v.Directory, Mode: v.Mode, Version: 1})
 		}
 	}
 	if e := r.Sync(syncCtx); e != nil {

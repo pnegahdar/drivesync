@@ -73,7 +73,7 @@ func legacyScan(r *Replica) (map[string]LocalFile, []string, error) {
 		if prior, ok := r.index[p]; d.IsDir() && ok && prior.Deleted && prior.Directory {
 			return nil
 		}
-		v, err := r.inspectScan(p, local, nil, nil)
+		v, err := r.inspect(p, local)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil

@@ -24,15 +24,16 @@ var errPullIndex = errors.New("local publication batch failed")
 // and commits. written is what flush must sync: each directory that received
 // an entry, and each ancestor of one not already synced in this pull.
 type pullIndexBatch struct {
-	replica   *Replica
-	ctx       context.Context
-	entries   []IndexEntry
-	positions map[string]int
-	prior     map[string]*IndexEntry
-	dirs      *dirCache
-	written   map[string]bool
-	durable   map[string]fileID
-	err       error
+	replica        *Replica
+	ctx            context.Context
+	entries        []IndexEntry
+	pendingDeletes []any
+	positions      map[string]int
+	prior          map[string]*IndexEntry
+	dirs           *dirCache
+	written        map[string]bool
+	durable        map[string]fileID
+	err            error
 }
 
 func newPullIndexBatch(r *Replica, ctx context.Context) *pullIndexBatch {
@@ -97,10 +98,12 @@ func (b *pullIndexBatch) save(entry IndexEntry) error {
 	} else {
 		b.positions[entry.Path] = len(b.entries)
 		b.entries = append(b.entries, entry)
-		if old, ok := b.replica.index[entry.Path]; ok {
-			b.prior[entry.Path] = &old
-		} else {
-			b.prior[entry.Path] = nil
+		if _, saved := b.prior[entry.Path]; !saved {
+			if old, ok := b.replica.index[entry.Path]; ok {
+				b.prior[entry.Path] = &old
+			} else {
+				b.prior[entry.Path] = nil
+			}
 		}
 	}
 	b.replica.Remember(entry)
@@ -118,9 +121,31 @@ func (b *pullIndexBatch) discard() {
 	}
 	b.clear()
 }
+func (b *pullIndexBatch) deletePending(pid string) {
+	b.pendingDeletes = append(b.pendingDeletes, pid)
+}
+
+func (r *Replica) withPullBatch(ctx context.Context, fn func() error) error {
+	if r.pullIndex != nil {
+		return fn()
+	}
+	batch := newPullIndexBatch(r, ctx)
+	r.pullIndex = batch
+	defer func() { r.pullIndex = nil; batch.discard() }()
+	err := fn()
+	if batch.err != nil {
+		return batch.err
+	}
+	if fe := batch.flush(); fe != nil {
+		return fe
+	}
+	return err
+}
+
 func (b *pullIndexBatch) clear() {
 	b.dirs.Close()
 	b.entries = nil
+	b.pendingDeletes = nil
 	b.positions = map[string]int{}
 	b.prior = map[string]*IndexEntry{}
 	b.written = map[string]bool{}
@@ -136,7 +161,7 @@ func (b *pullIndexBatch) flush() (err error) {
 			b.discard()
 		}
 	}()
-	if len(b.entries) == 0 {
+	if len(b.entries) == 0 && len(b.pendingDeletes) == 0 {
 		b.clear()
 		return nil
 	}
@@ -191,6 +216,11 @@ func (b *pullIndexBatch) flush() (err error) {
 	}
 	if err = w.close(); err != nil {
 		return err
+	}
+	if len(b.pendingDeletes) > 0 {
+		if err = execIn(b.ctx, tx, "DELETE FROM pending WHERE id IN (", b.pendingDeletes); err != nil {
+			return err
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return err

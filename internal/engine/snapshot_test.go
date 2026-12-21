@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"reflect"
@@ -20,11 +22,20 @@ import (
 // snapshotURLStore signs fake URLs and can hold or fail snapshot publication.
 type snapshotURLStore struct {
 	BlobStore
-	signErr atomic.Bool
-	putErr  atomic.Bool
-	puts    atomic.Int64
-	entered chan struct{}
-	gate    chan struct{}
+	signErr         atomic.Bool
+	putErr          atomic.Bool
+	onlySnapshotURL bool
+	puts            atomic.Int64
+	opens           atomic.Int64
+	entered         chan struct{}
+	gate            chan struct{}
+}
+
+func (b *snapshotURLStore) Open(ctx context.Context, f, id string) (io.ReadCloser, error) {
+	if id == SnapshotBlobID {
+		b.opens.Add(1)
+	}
+	return b.BlobStore.Open(ctx, f, id)
 }
 
 func (b *snapshotURLStore) Put(ctx context.Context, f, id string, r io.Reader) (int64, error) {
@@ -43,6 +54,9 @@ func (b *snapshotURLStore) Put(ctx context.Context, f, id string, r io.Reader) (
 	return b.BlobStore.Put(ctx, f, id, r)
 }
 func (b *snapshotURLStore) DownloadURL(ctx context.Context, f, id string, ttl time.Duration) (string, error) {
+	if b.onlySnapshotURL && id != SnapshotBlobID {
+		return "", nil
+	}
 	if ttl != 5*time.Minute || b.signErr.Load() {
 		return "", errors.New("sign failed")
 	}
@@ -263,14 +277,19 @@ func TestSnapshotRebuildCountsRowsNotVersions(t *testing.T) {
 	if d := store.fetch(t, f.ID, v2, u); len(d.Rows) != 5 {
 		t.Fatal(len(d.Rows))
 	}
-	// A new authority recovers the stored version from the header.
+	// A new authority reads the stored version from the folder row.
 	fresh := NewServer(s.Meta, store)
 	fresh.SnapshotRows = 3
-	if v, _, e := fresh.Client(owner).Snapshot(ctx, f.ID); e != nil || v != v2 || store.puts.Load() != 2 {
-		t.Fatal("restart rebuilt", v, v2, store.puts.Load(), e)
+	if v, _, e := fresh.Client(owner).Snapshot(ctx, f.ID); e != nil || v != v2 || store.puts.Load() != 2 || store.opens.Load() != 0 {
+		t.Fatal("restart rebuilt", v, v2, store.puts.Load(), store.opens.Load(), e)
 	}
-	if v, _, e := NewServer(s.Meta, store).Client(owner).Snapshot(ctx, f.ID); e != nil || v != 0 || !store.stored(f.ID) {
-		t.Fatal("default threshold", v, e)
+	freshFive := NewServer(s.Meta, store)
+	freshFive.SnapshotRows = 5
+	if v, _, e := freshFive.Client(owner).Snapshot(ctx, f.ID); e != nil || v != v2 || !store.stored(f.ID) {
+		t.Fatal("threshold 5", v, v2, e)
+	}
+	if v, _, e := NewServer(s.Meta, store).Client(owner).Snapshot(ctx, f.ID); e != nil || v != 0 || store.stored(f.ID) {
+		t.Fatal("default threshold kept snapshot", v, e)
 	}
 	s.SnapshotRows = 6
 	if v, _, e := c.Snapshot(ctx, f.ID); e != nil || v != 0 || store.stored(f.ID) {
@@ -278,22 +297,232 @@ func TestSnapshotRebuildCountsRowsNotVersions(t *testing.T) {
 	}
 }
 
-func TestSnapshotRecoversMissingBlob(t *testing.T) {
-	s, store := snapshotServer(t, 2)
-	c := s.Client(owner)
-	f, k := sharedFor(t, c)
-	ctx := context.Background()
-	putN(t, c, f, k, "m", 2)
-	v, _, e := c.Snapshot(ctx, f.ID)
-	if e != nil || v == 0 {
-		t.Fatal(v, e)
+type snapshotFallbackCounter struct {
+	*HTTPClient
+	pages     atomic.Int64
+	rows      atomic.Int64
+	snapshots atomic.Int64
+}
+
+func (c *snapshotFallbackCounter) Changes(ctx context.Context, folder string, after uint64) (Delta, error) {
+	d, e := c.HTTPClient.Changes(ctx, folder, after)
+	c.pages.Add(1)
+	c.rows.Add(int64(len(d.Rows)))
+	return d, e
+}
+
+func (c *snapshotFallbackCounter) ChangesPages(ctx context.Context, folder string, after uint64, fn func(Delta) error) error {
+	return c.HTTPClient.ChangesPages(ctx, folder, after, func(d Delta) error {
+		c.pages.Add(1)
+		c.rows.Add(int64(len(d.Rows)))
+		return fn(d)
+	})
+}
+
+func (c *snapshotFallbackCounter) Snapshot(ctx context.Context, folder string) (uint64, string, error) {
+	c.snapshots.Add(1)
+	return c.HTTPClient.Snapshot(ctx, folder)
+}
+
+func queryNativeSnapshotCols(t *testing.T, m testStore, folder string) (uint64, uint64) {
+	t.Helper()
+	var sv, sh int64
+	switch s := m.(type) {
+	case *SQLiteMetaStore:
+		if e := s.reads.QueryRow("SELECT COALESCE(snapshot_version, 0), COALESCE(snapshot_horizon, 0) FROM folders WHERE id=?", folder).Scan(&sv, &sh); e != nil {
+			t.Fatal(e)
+		}
+	case *PostgresMetaStore:
+		if e := s.db.QueryRow(`SELECT COALESCE(snapshot_version, 0), COALESCE(snapshot_horizon, 0) FROM `+s.tbl("folders")+` WHERE id=$1`, folder).Scan(&sv, &sh); e != nil {
+			t.Fatal(e)
+		}
+	default:
+		t.Fatalf("%T", m)
 	}
-	if e := store.BlobStore.Delete(ctx, f.ID, SnapshotBlobID); e != nil {
+	return uint64(sv), uint64(sh)
+}
+
+func TestSnapshotStateInFolderRow(t *testing.T) {
+	ctx := context.Background()
+	m1, m2 := openMetaPair(t)
+	blobs := NewMemoryBlobStore()
+	store := &snapshotURLStore{BlobStore: blobs, onlySnapshotURL: true}
+	s1 := NewServer(m1, store)
+	s2 := NewServer(m2, store)
+	s1.SnapshotRows = 2
+	s2.SnapshotRows = 2
+
+	c1 := s1.Client(owner)
+	c2 := s2.Client(owner)
+	f, k := sharedFor(t, c1)
+	rows := putN(t, c1, f, k, "a", 3)
+
+	// Initial build commits snapshot state to the folder row with zero Open(snapshot) calls.
+	v1, u1, e := c1.Snapshot(ctx, f.ID)
+	if e != nil || v1 == 0 || u1 == "" || store.puts.Load() != 1 || store.opens.Load() != 0 {
+		t.Fatalf("initial snapshot: v=%d u=%q puts=%d opens=%d err=%v", v1, u1, store.puts.Load(), store.opens.Load(), e)
+	}
+	if st, e := s2.folderSnapshotState(ctx, f.ID); e != nil || st.snapshotVersion != v1 {
+		t.Fatalf("folder snapshot state: %+v err=%v", st, e)
+	}
+	if sv, sh := queryNativeSnapshotCols(t, m2, f.ID); sv != v1 || sh != 0 {
+		t.Fatalf("native columns: snapshot_version=%d snapshot_horizon=%d want=%d,0", sv, sh, v1)
+	}
+
+	// Second authority serves from the folder row without calling Open(snapshot) or rebuilding.
+	put(t, c1, f, k, "a0", rows[0].Version, []byte("updated"))
+	v2, u2, e := c2.Snapshot(ctx, f.ID)
+	if e != nil || v2 != v1 || u2 == "" || store.puts.Load() != 1 || store.opens.Load() != 0 {
+		t.Fatalf("second authority snapshot: v=%d want=%d puts=%d opens=%d err=%v", v2, v1, store.puts.Load(), store.opens.Load(), e)
+	}
+	// DeleteFolder clears snapshot_version and snapshot_horizon in the transaction that schedules deletion.
+	if e := c1.DeleteFolder(ctx, f.ID); e != nil {
 		t.Fatal(e)
 	}
-	s.cacheSnapshot(f.ID, snapshotInfo{}, false)
-	if v2, u, e := c.Snapshot(ctx, f.ID); e != nil || v2 != v || u == "" || !store.stored(f.ID) || store.puts.Load() != 2 {
-		t.Fatal(v2, e, store.puts.Load())
+	if sv, sh := queryNativeSnapshotCols(t, m2, f.ID); sv != 0 || sh != 0 {
+		t.Fatalf("native columns after DeleteFolder: snapshot_version=%d snapshot_horizon=%d", sv, sh)
+	}
+
+	// Cross-authority guard: while s1 holds the folder's build read lock, s2 returns "no snapshot"
+	// rather than starting a duplicate build; total builds for fCross is 1.
+	fCross, kCross := sharedFor(t, c1)
+	putN(t, c1, fCross, kCross, "x", 3)
+	hookEntered := make(chan struct{})
+	hookRelease := make(chan struct{})
+	s1.snapshots.buildHook = func(id string) {
+		if id == fCross.ID {
+			close(hookEntered)
+			<-hookRelease
+		}
+	}
+	type snapRes struct {
+		v uint64
+		u string
+		e error
+	}
+	s1Done := make(chan snapRes, 1)
+	go func() {
+		v, u, err := c1.Snapshot(ctx, fCross.ID)
+		s1Done <- snapRes{v, u, err}
+	}()
+	<-hookEntered
+	if v, u, e := c2.Snapshot(ctx, fCross.ID); e != nil || v != 0 || u != "" {
+		close(hookRelease)
+		t.Fatalf("concurrent second authority expected no snapshot, got v=%d u=%q err=%v", v, u, e)
+	}
+	close(hookRelease)
+	s1.snapshots.buildHook = nil
+	r1 := <-s1Done
+	if r1.e != nil || r1.v == 0 || r1.u == "" || store.puts.Load() != 2 || store.opens.Load() != 0 {
+		t.Fatalf("s1 build: %+v puts=%d opens=%d", r1, store.puts.Load(), store.opens.Load())
+	}
+	if v, u, e := c2.Snapshot(ctx, fCross.ID); e != nil || v != r1.v || u == "" || store.puts.Load() != 2 || store.opens.Load() != 0 {
+		t.Fatalf("s2 post-build: v=%d want=%d puts=%d opens=%d err=%v", v, r1.v, store.puts.Load(), store.opens.Load(), e)
+	}
+
+	// deleteSnapshot clears snapshot state in the folder row so a subsequent call rebuilds cleanly.
+	if e := s1.deleteSnapshot(ctx, fCross.ID); e != nil {
+		t.Fatal(e)
+	}
+	if st, e := s1.folderSnapshotState(ctx, fCross.ID); e != nil || st.snapshotVersion != 0 || st.snapshotHorizon != 0 {
+		t.Fatalf("expected cleared snapshot state, got %+v err=%v", st, e)
+	}
+	if v, u, e := c2.Snapshot(ctx, fCross.ID); e != nil || v != r1.v || u == "" || store.puts.Load() != 3 || store.opens.Load() != 0 {
+		t.Fatalf("rebuild after deleteSnapshot: v=%d puts=%d opens=%d err=%v", v, store.puts.Load(), store.opens.Load(), e)
+	}
+
+	// Build semaphore (4): while 4 builds are in flight, a 5th folder gets "no snapshot"
+	// and a replica syncing it falls back to paged Changes.
+	var busyFolders [5]Folder
+	var busyKeys [5]FolderKey
+	var sampleRow Row
+	for i := range busyFolders {
+		busyFolders[i], busyKeys[i] = sharedFor(t, c1)
+		seeded := putN(t, c1, busyFolders[i], busyKeys[i], fmt.Sprintf("s%d_", i), 3)
+		if i == 4 {
+			sampleRow = seeded[0]
+		}
+	}
+	// Seed >512 rows in the 5th folder so fallback exercises multi-page Changes.
+	if e := m1.Transaction(ctx, func(m *Metadata) error {
+		for n := 3; n < 520; n++ {
+			name := fmt.Sprintf("extra_%03d", n)
+			pid, err := PathID(busyKeys[4], busyFolders[4].ID, name)
+			if err != nil {
+				return err
+			}
+			meta, err := SealMetadata(busyKeys[4], busyFolders[4].ID, pid, FileMetadata{
+				Path: name, BlobID: sampleRow.BlobID, Size: 4, Mode: 0600, Hash: strings.Repeat("0", 64),
+			})
+			if err != nil {
+				return err
+			}
+			r := sampleRow
+			r.FolderID = busyFolders[4].ID
+			r.PathID = pid
+			r.SealedSize = SealedSize(4)
+			r.Metadata = meta
+			m.Files[busyFolders[4].ID][pid] = r
+		}
+		return nil
+	}); e != nil {
+		t.Fatal(e)
+	}
+
+	store.entered = make(chan struct{}, maxSnapshotBuilds)
+	store.gate = make(chan struct{})
+	var wg sync.WaitGroup
+	var buildErrs [maxSnapshotBuilds]error
+	var buildVers [maxSnapshotBuilds]uint64
+	for i := 0; i < maxSnapshotBuilds; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			buildVers[idx], _, buildErrs[idx] = c1.Snapshot(ctx, busyFolders[idx].ID)
+		}(i)
+	}
+	for i := 0; i < maxSnapshotBuilds; i++ {
+		<-store.entered
+	}
+
+	if v, u, e := c1.Snapshot(ctx, busyFolders[4].ID); e != nil || v != 0 || u != "" {
+		close(store.gate)
+		wg.Wait()
+		t.Fatalf("5th build while semaphore full: v=%d u=%q err=%v", v, u, e)
+	}
+
+	authority := httptest.NewServer(s1.Handler(func(*http.Request) (Principal, error) { return owner, nil }))
+	defer authority.Close()
+	httpClient := NewHTTPClient(authority.URL, nil)
+	counter := &snapshotFallbackCounter{HTTPClient: httpClient}
+	rep := lazyReplica(t, counter, busyFolders[4], busyKeys[4])
+	if e := rep.Sync(syncCtx); e != nil {
+		close(store.gate)
+		wg.Wait()
+		t.Fatal(e)
+	}
+	if counter.snapshots.Load() != 1 || counter.pages.Load() < 2 || counter.rows.Load() != 520 {
+		close(store.gate)
+		wg.Wait()
+		t.Fatalf("expected multi-page fallback to Changes: snapshots=%d pages=%d rows=%d", counter.snapshots.Load(), counter.pages.Load(), counter.rows.Load())
+	}
+	fetchOK(t, rep, "s4_0")
+
+	close(store.gate)
+	wg.Wait()
+	store.entered = nil
+	store.gate = nil
+	for i := 0; i < maxSnapshotBuilds; i++ {
+		if buildErrs[i] != nil || buildVers[i] == 0 {
+			t.Fatalf("slot %d: v=%d err=%v", i, buildVers[i], buildErrs[i])
+		}
+	}
+	// Once the semaphore drains, the 5th folder builds a snapshot normally.
+	if v, u, e := c1.Snapshot(ctx, busyFolders[4].ID); e != nil || v == 0 || u == "" {
+		t.Fatalf("5th folder after semaphore release: v=%d u=%q err=%v", v, u, e)
+	}
+	if store.opens.Load() != 0 {
+		t.Fatalf("expected zero Open(snapshot) calls, got %d", store.opens.Load())
 	}
 }
 
@@ -469,14 +698,19 @@ func TestSnapshotDeletedWithFolder(t *testing.T) {
 		if e := c.DeleteFolder(ctx, f.ID); e != nil {
 			t.Fatal(e)
 		}
-		collect(t, s, f.ID)
+		err := s.CollectGarbage(ctx)
+		state, readErr := s.folderSnapshotState(ctx, f.ID)
 		close(store.gate)
+		if err != nil || readErr != nil || !state.gone || state.version == 0 {
+			t.Fatal("lost cleanup during publication", state, err, readErr)
+		}
 		if e := <-done; e != ErrDenied {
 			t.Fatal(e)
 		}
 		if store.stored(f.ID) {
 			t.Fatal("publication after deletion left an orphan")
 		}
+		collect(t, s, f.ID)
 	})
 }
 
@@ -618,5 +852,56 @@ func TestSnapshotDirectoryBlobStore(t *testing.T) {
 	}
 	if store.stored(f.ID) {
 		t.Fatal("snapshot outlived its folder")
+	}
+}
+
+func TestSnapshotPublicationAcrossAuthorities(t *testing.T) {
+	ctx := context.Background()
+	m1, m2 := openMetaPair(t)
+	blobs := NewMemoryBlobStore()
+	gate := make(chan struct{})
+	first := &snapshotURLStore{BlobStore: blobs, entered: make(chan struct{}, 1), gate: gate}
+	second := &snapshotURLStore{BlobStore: blobs}
+	a, b := NewServer(m1, first), NewServer(m2, second)
+	a.SnapshotRows, b.SnapshotRows = 2, 2
+	c := a.Client(owner)
+	f, k := sharedFor(t, c)
+	putN(t, c, f, k, "a", 3)
+	done := make(chan error, 1)
+	go func() { _, err := a.writeSnapshot(ctx, f.ID); done <- err }()
+	select {
+	case <-first.entered:
+	case err := <-done:
+		t.Fatalf("build ended before Put: %v", err)
+	}
+	_, err := b.writeSnapshot(ctx, f.ID)
+	close(gate)
+	if e := <-done; e != nil {
+		t.Fatal(e)
+	}
+	if !errors.Is(err, errNoSnapshot) || second.puts.Load() != 0 {
+		t.Fatalf("overlapping publication: %v", err)
+	}
+	old, _ := queryNativeSnapshotCols(t, m2, f.ID)
+	b.dropSmallSnapshot(ctx, f.ID, old)
+	if !second.stored(f.ID) {
+		t.Fatal("drop ignored current live count")
+	}
+	putN(t, c, f, k, "b", 1)
+	latest, e := b.writeSnapshot(ctx, f.ID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	a.SnapshotRows = 10
+	a.dropSmallSnapshot(ctx, f.ID, old)
+	if e = a.commitSnapshotState(ctx, f.ID, snapshotInfo{version: old}); !errors.Is(e, errNoSnapshot) {
+		t.Fatalf("stale commit: %v", e)
+	}
+	if v, _ := queryNativeSnapshotCols(t, m1, f.ID); v != latest.version || !second.stored(f.ID) {
+		t.Fatalf("stale cleanup broke publication at %d", v)
+	}
+	a.dropSmallSnapshot(ctx, f.ID, latest.version)
+	if v, _ := queryNativeSnapshotCols(t, m1, f.ID); v != 0 || second.stored(f.ID) {
+		t.Fatal("matching drop failed")
 	}
 }

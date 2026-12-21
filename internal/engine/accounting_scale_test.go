@@ -25,7 +25,12 @@ func TestFinishAccountingLinear(t *testing.T) {
 	measure := func(n int) (float64, time.Duration) {
 		m := fixture(n)
 		start := time.Now()
-		allocs := testing.AllocsPerRun(3, func() { m.Prepare(false); m.Finish() })
+		allocs := testing.AllocsPerRun(3, func() {
+			m.Prepare(false)
+			if err := m.Finish(); err != nil {
+				t.Fatal(err)
+			}
+		})
 		return allocs, time.Since(start)
 	}
 	small, st := measure(128)

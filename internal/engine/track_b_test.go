@@ -78,7 +78,7 @@ func TestWaitManyOnlyChangedOrRevokedFolders(t *testing.T) {
 	http := clients(t, s, true)(peer).(*HTTPClient)
 	ctx, cancel := context.WithTimeout(syncCtx, 5*time.Second)
 	defer cancel()
-	poll := func(change func()) FolderVersion {
+	poll := func(recheck bool, change func()) FolderVersion {
 		t.Helper()
 		results := make(chan wireResponse, 1)
 		go func() {
@@ -111,20 +111,25 @@ func TestWaitManyOnlyChangedOrRevokedFolders(t *testing.T) {
 			t.Fatal(err)
 		}
 		change()
-		check(accessIDs, 1)
-		check(versionIDs, 1)
+		if recheck {
+			check(accessIDs, 1)
+			check(versionIDs, 1)
+		}
 		out := <-results
+		if !recheck && (len(accessIDs) != 0 || len(versionIDs) != 0) {
+			t.Fatalf("payload wake queried access=%d versions=%d", len(accessIDs), len(versionIDs))
+		}
 		if len(out.Versions) != 1 || out.Versions[0].Folder != f.ID {
 			t.Fatalf("%+v", out.Versions)
 		}
 		return out.Versions[0]
 	}
-	changed := poll(func() { put(t, c, f, k, "new", 0, []byte("change")) })
+	changed := poll(false, func() { put(t, c, f, k, "new", 0, []byte("change")) })
 	if changed.Version == 0 || changed.Error != nil {
 		t.Fatal(changed)
 	}
 	waits[len(waits)-1].After = changed.Version
-	denied := poll(func() {
+	denied := poll(true, func() {
 		if err := c.Revoke(ctx, f.ID, peer); err != nil {
 			t.Fatal(err)
 		}
@@ -150,25 +155,25 @@ func (s recordingWaitStore) folderVersions(ctx context.Context, p Principal, ids
 }
 
 func TestWaitManyFinalCheckAppliesFolderPolicy(t *testing.T) {
-	s, _ := testServer(t)
+	s, meta := testServer(t)
 	a, _ := folderFor(t, s.Client(owner), Limits{})
 	b, _ := folderFor(t, s.Client(owner), Limits{})
-	type finalCheckKey struct{}
+	drainPostgresWakes(t, meta)
 	var checks atomic.Int32
-	s.FolderAccess = func(ctx context.Context, _ Principal, ids []string) (map[string]bool, error) {
-		if ctx.Value(finalCheckKey{}) == nil {
+	s.FolderAccess = func(_ context.Context, _ Principal, ids []string) (map[string]bool, error) {
+		if !slices.Equal(ids, []string{a.ID, b.ID}) {
+			t.Errorf("policy checked %v", ids)
+		}
+		if checks.Add(1) == 1 {
+			s.wakes.bumpGen()
 			return map[string]bool{a.ID: true, b.ID: true}, nil
 		}
-		if !slices.Equal(ids, []string{a.ID, b.ID}) {
-			t.Errorf("final policy checked %v", ids)
-		}
-		checks.Add(1)
 		return map[string]bool{a.ID: true}, nil
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
 	defer cancel()
-	got, err := s.waitMany(ctx, context.WithValue(t.Context(), finalCheckKey{}, true), owner, []FolderWait{{Folder: a.ID}, {Folder: b.ID}})
-	if err != nil || len(got) != 1 || got[0].Folder != b.ID || !errors.Is(decodeError(got[0].Error), ErrDenied) || checks.Load() != 1 {
+	got, err := s.WaitMany(ctx, owner, []FolderWait{{Folder: a.ID}, {Folder: b.ID}})
+	if err != nil || len(got) != 1 || got[0].Folder != b.ID || !errors.Is(decodeError(got[0].Error), ErrDenied) || checks.Load() != 2 {
 		t.Fatalf("results %+v, error %v, policy checks %d", got, err, checks.Load())
 	}
 }
@@ -477,8 +482,8 @@ func TestBatchGarbageDeleteRetainsFailures(t *testing.T) {
 	if err := s.CollectGarbage(syncCtx); !errors.Is(err, errBatchDeleteTest) {
 		t.Fatal(err)
 	}
-	keys, err := meta.garbagePage(syncCtx, "", "", 64)
-	if err != nil || len(keys) != 1 || keys[0] != f.ID+"/"+b.BlobID || blobs.calls != 1 {
+	keys, err := meta.garbagePage(syncCtx, s.now().UnixNano(), dueKey{}, dueKey{}, 64)
+	if err != nil || len(keys) != 1 || keys[0].id != f.ID+"/"+b.BlobID || blobs.calls != 1 {
 		t.Fatal(keys, err, blobs.calls)
 	}
 }
@@ -542,19 +547,25 @@ func TestHTTPWaitHubReissuesOnNewFolder(t *testing.T) {
 	}
 	nextResult := register(ctx, newcomer, 7)
 	again := receive()
-	if len(again.waits) != 2 {
-		t.Fatalf("reissued batch %+v", again.waits)
+	if len(again.waits) != 1 || again.waits[0].Folder != newcomer {
+		t.Fatalf("newcomer batch %+v", again.waits)
 	}
 	select {
 	case <-p.canceled:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+		t.Fatal("new folder canceled active poll")
+	default:
 	}
 	again.reply <- []FolderVersion{{Folder: newcomer, Version: 8}}
-	if result := <-firstResult; result.err != nil || result.version != 3 {
+	if result := <-nextResult; result.err != nil || result.version != 8 {
 		t.Fatal(result)
 	}
-	if result := <-nextResult; result.err != nil || result.version != 8 {
+	select {
+	case result := <-firstResult:
+		t.Fatalf("idle folder returned early: %+v", result)
+	default:
+	}
+	p.reply <- []FolderVersion{{Folder: first, Version: 4}}
+	if result := <-firstResult; result.err != nil || result.version != 4 {
 		t.Fatal(result)
 	}
 }

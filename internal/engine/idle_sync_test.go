@@ -778,15 +778,19 @@ type deadlineMeta struct {
 	mu           sync.Mutex
 	reads        int
 	transactions int
+	first        func()
 	second       func()
 }
 
 func (m *deadlineMeta) folderVersion(ctx context.Context, p Principal, id string) (uint64, error) {
 	m.mu.Lock()
 	m.reads++
-	h := m.second
-	if m.reads != 2 {
-		h = nil
+	var h func()
+	switch m.reads {
+	case 1:
+		h = m.first
+	case 2:
+		h = m.second
 	}
 	m.mu.Unlock()
 	if h != nil {
@@ -803,7 +807,7 @@ func (m *deadlineMeta) Transaction(ctx context.Context, fn func(*Metadata) error
 
 func TestTimedOutWaitReadsOnlyTheVersion(t *testing.T) {
 	member := Principal{"tenant", "member"}
-	setup := func(t *testing.T) (*deadlineMeta, Client, Client, Folder, Row) {
+	setup := func(t *testing.T) (*Server, *deadlineMeta, Client, Client, Folder, Row) {
 		_, m := testServer(t)
 		dm := &deadlineMeta{testStore: m}
 		s := NewServer(dm, NewMemoryBlobStore())
@@ -822,19 +826,20 @@ func TestTimedOutWaitReadsOnlyTheVersion(t *testing.T) {
 			t.Fatal(e)
 		}
 		dm.reads, dm.transactions = 0, 0
-		return dm, admin, client(member), f, row
+		return s, dm, admin, client(member), f, row
 	}
 	t.Run("cost", func(t *testing.T) {
-		dm, _, c, f, row := setup(t)
+		_, dm, _, c, f, row := setup(t)
 		if v, e := c.Wait(syncCtx, f.ID, row.Version); e != nil || v != row.Version {
 			t.Fatal(v, e)
 		}
-		if dm.reads != 2 || dm.transactions != 0 {
+		if dm.reads != 1 || dm.transactions != 0 {
 			t.Fatalf("%d version reads, %d transactions", dm.reads, dm.transactions)
 		}
 	})
 	t.Run("news at the deadline", func(t *testing.T) {
-		dm, _, c, f, row := setup(t)
+		s, dm, _, c, f, row := setup(t)
+		dm.first = func() { s.wakes.bumpGen() }
 		dm.second = func() {
 			if e := dm.testStore.Transaction(syncCtx, func(m *Metadata) error {
 				v := m.Folders[f.ID]
@@ -854,7 +859,8 @@ func TestTimedOutWaitReadsOnlyTheVersion(t *testing.T) {
 		"deleted": func(c Client, id string) error { return c.DeleteFolder(syncCtx, id) },
 	} {
 		t.Run(name+" at the deadline", func(t *testing.T) {
-			dm, admin, c, f, row := setup(t)
+			s, dm, admin, c, f, row := setup(t)
+			dm.first = func() { s.wakes.bumpGen() }
 			dm.second = func() {
 				if e := end(admin, f.ID); e != nil {
 					t.Error(e)

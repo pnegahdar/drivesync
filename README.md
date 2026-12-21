@@ -121,14 +121,15 @@ leave empty placeholders without index entries; the next sync adopts those
 whose paths match authenticated incoming rows.
 
 Replica state stores directory prefixes once and uses compact binary entries
-with raw hashes and blob ids. Existing local indexes migrate automatically on
-attach, in one transaction. Authority rows, encrypted metadata and the wire
-format remain compatible with earlier stations.
+with raw hashes and blob ids. Existing local indexes upgrade automatically on
+attach. Once v0.5.9 writes file signatures, older replicas cannot read the
+index. See the [release notes](RELEASE_NOTES.md) for upgrade details.
 
-`Options.Downloads` bounds parallel transfers (zero selects eight, at most 256).
-Transfers stage ciphertext in bounded batches, with at most 512 MiB queued on
-disk. Larger individual files stream directly through authentication. Publication
-remains serial, with the usual conflict preservation and fsync guarantees.
+`Options.Uploads` and `Options.Downloads` bound parallel transfers. Each
+defaults to eight. Downloads stage ciphertext in bounded batches, with at
+most 512 MiB queued on disk. Larger individual files stream directly through
+authentication. Publication remains serial, with conflict preservation and
+fsync guarantees.
 
 Authorities with a `BlobURLStore` can serve fresh replicas a compressed packed
 file list with one direct download, followed by `Changes` to catch up. Set
@@ -170,14 +171,20 @@ Usage is sealed bytes, live entries, and reserved bytes.
 ## Platform support
 
 macOS and Linux are supported, including `CGO_ENABLED=0`. macOS watches the
-tree with FSEvents through purego. Linux uses inotify. Both debounce for 150 ms.
-On macOS a change FSEvents names reads only the folders it names, and the
-whole tree is walked only on lost events, a change to the root, ignore rules or
-markers, after sleep or a reopened root, and hourly as a safety net. On Linux, without a watcher, or while local work is left over, the
-tree is rescanned every `RescanInterval` (30 s). A pass with nothing to upload contacts the authority
-only when the folder's long poll reports a newer version or anything is in
-doubt, and at least every five minutes. `Sync` always contacts it. kqueue is not
-used. Other operating systems are not supported.
+tree with FSEvents through purego. Linux uses inotify. Both default to a
+150 ms debounce with a deadline for continuous activity.
+
+On macOS, a path event rescans its parent folder, including the subtree of a
+named directory. A full walk handles lost events, changes to the root, ignore
+rules or markers, wake from sleep, a reopened root, and unsettled passes. An
+hourly walk checks for missed changes. Linux reports path events and falls back
+to polling when it runs out of watches. Linux and other trees without full
+watcher coverage keep the `RescanInterval` walk (30 s by default).
+
+A quiet background pass may skip the authority when a recent poll confirmed
+its version and no local state is waiting for a pull. It checks at startup,
+at least every five minutes, and after a failed poll, a failed pass, or
+`Retry`. `Sync` always contacts the authority.
 
 ## How it works
 
@@ -186,6 +193,8 @@ Peers download into a staging file, authenticate it, then publish with fsync
 and rename. Renames commit as one create/delete pair. A losing local write is
 kept as a conflict copy. Matching authenticated content is adopted in place,
 so an existing tree can be attached without uploading those bytes again.
+The replica index remembers hashes alongside file signatures. After a
+restart, an unchanged file with a matching signature needs only a stat.
 
 Path ids, metadata, and content use separate keys. Chunks are bound to the
 folder, blob, path, index, and a final flag. Case collisions keep both
@@ -206,7 +215,15 @@ The included blob stores are an in-memory store and a durable local directory.
 `BlobStore.Put` must publish only after a clean EOF. An embedder can add an
 object-store backend without taking an SDK dependency. Metadata is SQLite or
 Postgres. `OpenPostgresMetaStore` needs a pool of at least three connections.
-`QuotaPolicy` is the other extension point.
+`QuotaPolicy` runs outside metadata transactions. Shared-folder writes keep
+the owner's allocation fixed and acquire the owner accounting lock only when
+they need to read or change the account.
+
+Authority schema v3 indexes frequently queried metadata fields and the next
+due time for tickets and garbage. Existing SQLite authorities migrate at
+open. Existing Postgres authorities upgrade to schema v2 at open, then
+`Server.Run` backfills the files table and completes the upgrade to v3.
+Postgres startup on schema v3 runs without DDL.
 
 A blob store can also implement `BlobURLStore.DownloadURL` to return a URL for
 one sealed blob. The authority authorizes each blob before issuing a URL with a
@@ -215,8 +232,8 @@ authority headers, falling back to the authority when signing or direct delivery
 fails. Existing authorities without URL support continue to work. Treat signed
 URLs as secrets; revocation cannot recall URLs already issued before they expire.
 
-Fresh databases are required. This version does not migrate older schemas, and
-it does not provide historical recovery, key rotation, or chunk deduplication.
+Historical recovery, key rotation, and chunk deduplication are outside the
+current feature set.
 
 ## License
 

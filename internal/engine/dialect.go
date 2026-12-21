@@ -23,6 +23,7 @@ type sqlTx interface {
 type boundTx struct {
 	*sql.Tx
 	dollar bool
+	native bool
 }
 
 func (b boundTx) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
@@ -57,6 +58,149 @@ func ph(q string, dollar bool) string {
 	return b.String()
 }
 
+type lockedRoleKey struct{}
+type accountLockKey struct{}
+
+func appendIn(q string, args []any, column string, values []string, postgres bool) (string, []any) {
+	if postgres {
+		return q + column + " = ANY(?)", append(args, values)
+	}
+	q += column + " IN (" + strings.TrimSuffix(strings.Repeat("?,", len(values)), ",") + ")"
+	for _, value := range values {
+		args = append(args, value)
+	}
+	return q, args
+}
+
+func deleteFolderKeys(ctx context.Context, tx sqlTx, table, column, folder string, keys []string, postgres bool) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	if postgres {
+		_, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE folder=? AND "+column+" = ANY(?)", folder, keys)
+		return err
+	}
+	for len(keys) > 0 {
+		n := min(len(keys), 256)
+		q, args := appendIn("DELETE FROM "+table+" WHERE folder=? AND ", []any{folder}, column, keys[:n], false)
+		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+			return err
+		}
+		keys = keys[n:]
+	}
+	return nil
+}
+
+func deleteIDs(ctx context.Context, tx sqlTx, table string, ids []string, postgres bool) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if postgres {
+		_, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE id = ANY(?)", ids)
+		return err
+	}
+	for len(ids) > 0 {
+		n := min(len(ids), 256)
+		q, args := appendIn("DELETE FROM "+table+" WHERE ", nil, "id", ids[:n], false)
+		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+			return err
+		}
+		ids = ids[n:]
+	}
+	return nil
+}
+
+func toInt64Column(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int64:
+		return x, true
+	case uint64:
+		return int64(x), true
+	case int:
+		return int64(x), true
+	case int32:
+		return int64(x), true
+	default:
+		return 0, false
+	}
+}
+
+func writePostgresValues(ctx context.Context, tx sqlTx, prefix, suffix string, width int, args []any) error {
+	if len(args) == 0 {
+		return nil
+	}
+	head, ok := strings.CutSuffix(prefix, " VALUES ")
+	if !ok {
+		return ErrInvalid
+	}
+	for len(args) > 0 {
+		n := min(len(args), 4096*width)
+		chunk := args[:n]
+		rows := n / width
+		casts := make([]string, width)
+		cols := make([]any, width)
+		for col := range width {
+			switch chunk[col].(type) {
+			case string:
+				vals := make([]string, rows)
+				for r := range rows {
+					vals[r] = chunk[r*width+col].(string)
+				}
+				casts[col] = "?::text[]"
+				cols[col] = vals
+			case []byte:
+				vals := make([][]byte, rows)
+				for r := range rows {
+					b := chunk[r*width+col].([]byte)
+					if b == nil {
+						b = []byte{}
+					}
+					vals[r] = b
+				}
+				casts[col] = "?::bytea[]"
+				cols[col] = vals
+			case bool:
+				vals := make([]bool, rows)
+				for r := range rows {
+					vals[r] = chunk[r*width+col].(bool)
+				}
+				casts[col] = "?::boolean[]"
+				cols[col] = vals
+			case int, int32:
+				vals := make([]int32, rows)
+				for r := range rows {
+					v, ok := toInt64Column(chunk[r*width+col])
+					if !ok {
+						return ErrInvalid
+					}
+					vals[r] = int32(v)
+				}
+				casts[col] = "?::integer[]"
+				cols[col] = vals
+			case int64, uint64:
+				vals := make([]int64, rows)
+				for r := range rows {
+					v, ok := toInt64Column(chunk[r*width+col])
+					if !ok {
+						return ErrInvalid
+					}
+					vals[r] = v
+				}
+				casts[col] = "?::bigint[]"
+				cols[col] = vals
+			default:
+				return ErrInvalid
+			}
+		}
+		q := head + " SELECT * FROM unnest(" + strings.Join(casts, ",") + ")" + suffix
+		if _, err := tx.ExecContext(ctx, q, cols...); err != nil {
+			return err
+		}
+		args = args[n:]
+	}
+	return nil
+}
+
 func isUniqueViolation(err error) bool {
 	if err == nil {
 		return false
@@ -66,16 +210,15 @@ func isUniqueViolation(err error) bool {
 }
 
 type folderWaitState struct {
-	version, horizon uint64
-	deleted          bool
-	authEpoch        string
-	owner            Principal
+	version   uint64
+	deleted   bool
+	authEpoch string
+	owner     Principal
 }
 
 func waitState(f FolderRecord) folderWaitState {
 	return folderWaitState{
 		version:   f.Folder.Version,
-		horizon:   f.Folder.Horizon,
 		deleted:   f.Deleted,
 		authEpoch: f.AuthEpoch,
 		owner:     f.Folder.Owner,
@@ -85,16 +228,21 @@ func waitState(f FolderRecord) folderWaitState {
 // persistScoped loads the scoped rows, runs fn, and writes the diff.
 // It does not commit. Postgres filters legacy ticket rows by PathID in Go. A read-only scope returns
 // after the callback and leaves the caller to roll the snapshot back.
-func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, postgres bool) (map[string]bool, error) {
+func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, postgres bool) (map[string]uint64, error) {
 	scope, scoped := ScopeFromContext(ctx)
 	var e error
 	m := newMetadata()
+	m.grantsLoaded = !scoped || scope.Owner || scope.Create || scope.Folder == ""
 	old := map[string]map[string][]byte{}
 	beforeFolders := map[string]folderWaitState{}
-	// The expression each dialect's files_blob index is built on.
-	blobColumn := "json_extract(data,'$.BlobID')"
-	if postgres {
-		blobColumn = "ds_file_blob(data)"
+	// The expression each dialect's files_blob/files_b index is built on.
+	nativeFiles := !postgres
+	if btx, ok := tx.(boundTx); ok && postgres {
+		nativeFiles = btx.native
+	}
+	fileBlobColumn := "blob"
+	if postgres && !nativeFiles {
+		fileBlobColumn = "ds_file_blob(data)"
 	}
 	for _, table := range []string{"folders", "grants", "files", "tickets", "garbage"} {
 		old[table] = map[string][]byte{}
@@ -107,10 +255,7 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, post
 		}
 		var args []any
 		appendFilter := func(column string, values []string) {
-			q += " AND " + column + " IN (" + strings.TrimSuffix(strings.Repeat("?,", len(values)), ",") + ")"
-			for _, value := range values {
-				args = append(args, value)
-			}
+			q, args = appendIn(q+" AND ", args, column, values, postgres)
 		}
 		if scoped {
 			m.filesLoaded = !scope.NoFiles && scope.Paths == nil && scope.Blobs == nil
@@ -139,6 +284,26 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, post
 			default:
 				q += " WHERE TRUE"
 			}
+			if table == "grants" && !m.grantsLoaded {
+				if scope.Principal.valid() {
+					if role, ok := ctx.Value(lockedRoleKey{}).(Role); ok {
+						if f, exists := m.Folders[scope.Folder]; exists {
+							if key := principalKey(scope.Principal); key != principalKey(f.Folder.Owner) {
+								f.Grants[key] = role
+								m.Folders[scope.Folder] = f
+							}
+						}
+						if _, e = access(m, scope.Principal, scope.Folder, false, false); e != nil {
+							return nil, e
+						}
+						continue
+					}
+					q += " AND principal=?"
+					args = append(args, principalKey(scope.Principal))
+				} else if scope.ReadOnly {
+					continue
+				}
+			}
 			if table == "files" {
 				if scope.NoFiles || scope.Paths != nil && len(scope.Paths) == 0 || scope.Blobs != nil && len(scope.Blobs) == 0 {
 					continue
@@ -147,7 +312,7 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, post
 					appendFilter("path", scope.Paths)
 				}
 				if scope.Blobs != nil {
-					appendFilter(blobColumn, scope.Blobs)
+					appendFilter(fileBlobColumn, scope.Blobs)
 				}
 			}
 		}
@@ -180,7 +345,7 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, post
 					if len(scope.Blobs) == 0 {
 						continue
 					}
-					appendFilter(blobColumn, scope.Blobs)
+					appendFilter("blob", scope.Blobs)
 				}
 			}
 		}
@@ -203,7 +368,9 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, post
 					}
 				}
 			}
-			old[table][id] = data
+			if table != "grants" || m.grantsLoaded {
+				old[table][id] = data
+			}
 			switch table {
 			case "grants":
 				var role Role
@@ -268,42 +435,63 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, post
 		m.ctx = ctx
 		return nil, fn(m)
 	}
-	keys := map[string]bool{}
-	if scope, ok := ctx.Value(scopeKey{}).(Scope); ok && scope.Folder == "" && scope.Principal.valid() {
-		keys[principalKey(scope.Principal)] = true
-	}
-	for _, f := range m.Folders {
-		keys[principalKey(f.Folder.Owner)] = true
-	}
-	for _, g := range m.Garbage {
-		keys[principalKey(g.Owner)] = true
-	}
-	for key := range keys {
+	lockAccount, _ := ctx.Value(accountLockKey{}).(func(string) error)
+	loadedAccounts := map[string]Account{}
+	m.loadAccount = func(key string) (Account, error) {
+		if lockAccount != nil {
+			if err := lockAccount(key); err != nil {
+				return Account{}, err
+			}
+		}
 		var data []byte
-		e = tx.QueryRowContext(ctx, "SELECT data FROM accounts WHERE id=?", key).Scan(&data)
-		if e != nil && !errors.Is(e, sql.ErrNoRows) {
-			return nil, e
+		err := tx.QueryRowContext(ctx, "SELECT data FROM accounts WHERE id=?", key).Scan(&data)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return Account{}, err
 		}
 		var a Account
 		if len(data) > 0 {
-			if e = json.Unmarshal(data, &a); e != nil {
-				return nil, e
+			if err = json.Unmarshal(data, &a); err != nil {
+				return Account{}, err
 			}
 		}
-		m.Accounts[key] = a
+		loadedAccounts[key] = a
+		return a, nil
 	}
-	beforeAccounts := make(map[string]Account, len(m.Accounts))
-	for k, a := range m.Accounts {
-		beforeAccounts[k] = a
+	if !scoped {
+		rs, err := tx.QueryContext(ctx, "SELECT id FROM accounts ORDER BY id")
+		if err != nil {
+			return nil, err
+		}
+		var keys []string
+		for rs.Next() {
+			var key string
+			if err = rs.Scan(&key); err != nil {
+				rs.Close()
+				return nil, err
+			}
+			keys = append(keys, key)
+		}
+		err = rs.Err()
+		rs.Close()
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range keys {
+			if _, err = m.account(key); err != nil {
+				return nil, err
+			}
+		}
 	}
 	m.Prepare(m.filesLoaded)
 	if e = fn(m); e != nil {
 		return nil, e
 	}
-	m.Finish()
+	if e = m.Finish(); e != nil {
+		return nil, e
+	}
 	accounts := []any{}
 	for key, a := range m.Accounts {
-		if a == beforeAccounts[key] {
+		if a == loadedAccounts[key] {
 			continue
 		}
 		b, err := json.Marshal(a)
@@ -323,7 +511,7 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, post
 			return nil, e
 		}
 		next["folders"][id] = b
-		if !v.Deleted {
+		if m.grantsLoaded && !v.Deleted {
 			next["grants"][id+"/"+principalKey(v.Folder.Owner)], _ = json.Marshal(Owner)
 			for key, role := range v.Grants {
 				next["grants"][id+"/"+key], _ = json.Marshal(role)
@@ -354,33 +542,36 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, post
 		next["tickets"][id] = b
 	}
 	for _, table := range []string{"folders", "grants", "files", "tickets", "garbage"} {
-		prefix := "INSERT INTO " + table + "(id,folder,data) VALUES "
-		suffix := " ON CONFLICT(id) DO UPDATE SET data=excluded.data,folder=excluded.folder"
+		if table == "grants" && !m.grantsLoaded {
+			continue
+		}
+		prefix := "INSERT INTO " + table + "(id,folder,due,blob,writing,data) VALUES "
+		suffix := " ON CONFLICT(id) DO UPDATE SET data=excluded.data,folder=excluded.folder,due=excluded.due,blob=excluded.blob,writing=excluded.writing"
+		width := 6
 		if table == "files" {
-			prefix = "INSERT INTO files(folder,path,data) VALUES "
-			suffix = " ON CONFLICT(folder,path) DO UPDATE SET data=excluded.data"
+			prefix = "INSERT INTO files(folder,path,version,blob,deleted,deleted_at,data) VALUES "
+			suffix = " ON CONFLICT(folder,path) DO UPDATE SET data=excluded.data,version=excluded.version,blob=excluded.blob,deleted=excluded.deleted,deleted_at=excluded.deleted_at"
+			width = 7
 		}
 		if table == "grants" {
 			prefix = "INSERT INTO grants(folder,principal,data) VALUES "
 			suffix = " ON CONFLICT(folder,principal) DO UPDATE SET data=excluded.data"
+			width = 3
 		}
 		if table == "folders" {
-			prefix = "INSERT INTO folders(id,owner,name,live,data) VALUES "
-			suffix = " ON CONFLICT(id) DO UPDATE SET data=excluded.data,owner=excluded.owner,name=excluded.name,live=excluded.live"
-		}
-		width := 3
-		if table == "folders" {
-			width = 5
+			prefix = "INSERT INTO folders(id,owner,name,live,version,allocated,snapshot_version,snapshot_horizon,data) VALUES "
+			suffix = " ON CONFLICT(id) DO UPDATE SET data=excluded.data,owner=excluded.owner,name=excluded.name,live=excluded.live,version=excluded.version,allocated=excluded.allocated,snapshot_version=excluded.snapshot_version,snapshot_horizon=excluded.snapshot_horizon"
+			width = 9
 		}
 		if postgres && table == "tickets" {
-			prefix = "INSERT INTO tickets(id,folder,path,data) VALUES "
-			suffix = " ON CONFLICT(id) DO UPDATE SET data=excluded.data,folder=excluded.folder,path=excluded.path"
-			width = 4
+			prefix = "INSERT INTO tickets(id,folder,path,due,blob,writing,data) VALUES "
+			suffix = " ON CONFLICT(id) DO UPDATE SET data=excluded.data,folder=excluded.folder,path=excluded.path,due=excluded.due,blob=excluded.blob,writing=excluded.writing"
+			width = 7
 		}
 		if table == "garbage" {
-			prefix = "INSERT INTO garbage(id,folder,size,writing,data) VALUES "
-			suffix = " ON CONFLICT(id) DO UPDATE SET data=excluded.data,folder=excluded.folder,size=excluded.size,writing=excluded.writing"
-			width = 5
+			prefix = "INSERT INTO garbage(id,folder,size,writing,due,data) VALUES "
+			suffix = " ON CONFLICT(id) DO UPDATE SET data=excluded.data,folder=excluded.folder,size=excluded.size,writing=excluded.writing,due=excluded.due"
+			width = 6
 		}
 		updated, created := []any{}, []any{}
 		for id, b := range next[table] {
@@ -389,26 +580,32 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, post
 			}
 			var args []any
 			switch table {
-			case "files", "grants":
+			case "grants":
 				args = []any{id[:32], id[33:], b}
+			case "files":
+				row := m.Files[id[:32]][id[33:]]
+				args = []any{id[:32], id[33:], int64(row.Version), row.BlobID, row.Deleted, row.DeletedAt, b}
 			case "folders":
+				f := m.Folders[id]
 				live := 1
-				if m.Folders[id].Deleted {
+				if f.Deleted {
 					live = 0
 				}
-				args = []any{id, principalKey(m.Folders[id].Folder.Owner), m.Folders[id].Folder.Name, live, b}
+				args = []any{id, principalKey(f.Folder.Owner), f.Folder.Name, live, int64(f.Folder.Version), f.Allocated, int64(f.SnapshotVersion), int64(f.SnapshotHorizon), b}
 			case "tickets":
 				ticket := m.Tickets[id]
-				args = []any{id, ticket.FolderID, b}
+				due := ticketDue(ticket)
+				args = []any{id, ticket.FolderID, due, ticket.BlobID, ticket.Writing, b}
 				if postgres {
-					args = []any{id, ticket.FolderID, ticket.PathID, b}
+					args = []any{id, ticket.FolderID, ticket.PathID, due, ticket.BlobID, ticket.Writing, b}
 				}
 			case "garbage":
+				g := m.Garbage[id]
 				writing := 0
-				if m.Garbage[id].Writing {
+				if g.Writing {
 					writing = 1
 				}
-				args = []any{id, m.Garbage[id].FolderID, m.Garbage[id].Size, writing, b}
+				args = []any{id, g.FolderID, g.Size, writing, garbageDue(g), b}
 			}
 			if table == "folders" && old[table][id] == nil {
 				created = append(created, args...)
@@ -426,62 +623,75 @@ func persistScoped(ctx context.Context, tx sqlTx, fn func(*Metadata) error, post
 			return nil, e
 		}
 		if table == "files" || table == "grants" {
-			var remove *sql.Stmt
+			column := "path"
+			if table == "grants" {
+				column = "principal"
+			}
+			var byFolder map[string][]string
 			for id := range old[table] {
-				if _, ok := next[table][id]; ok {
-					continue
-				}
-				q := "DELETE FROM files WHERE folder=? AND path=?"
-				args := []any{id[:32], id[33:]}
-				if table == "grants" {
-					q = "DELETE FROM grants WHERE folder=? AND principal=?"
-				}
-				if remove == nil {
-					remove, e = tx.PrepareContext(ctx, q)
-					if e != nil {
-						return nil, e
+				if _, ok := next[table][id]; !ok {
+					if byFolder == nil {
+						byFolder = map[string][]string{}
 					}
+					folder := id[:32]
+					byFolder[folder] = append(byFolder[folder], id[33:])
 				}
-				if _, e = remove.ExecContext(ctx, args...); e != nil {
-					remove.Close()
+			}
+			for folder, keys := range byFolder {
+				if e = deleteFolderKeys(ctx, tx, table, column, folder, keys, postgres); e != nil {
 					return nil, e
 				}
 			}
-			if remove != nil {
-				remove.Close()
-			}
 			continue
 		}
-		gone := make([]any, 0)
+		var gone []string
 		for id := range old[table] {
 			if _, ok := next[table][id]; !ok {
 				gone = append(gone, id)
 			}
 		}
-		if e = execIn(ctx, tx, "DELETE FROM "+table+" WHERE id IN (", gone); e != nil {
+		if e = deleteIDs(ctx, tx, table, gone, postgres); e != nil {
 			return nil, e
 		}
 	}
-	changed := map[string]bool{}
+	nowNs := scopeNowUnixNano(scope)
+	changed := map[string]uint64{}
 	for id, f := range m.Folders {
-		if before, ok := beforeFolders[id]; !ok || before != waitState(f) {
-			changed[id] = true
+		after := waitState(f)
+		before, ok := beforeFolders[id]
+		if ok && (after.deleted && !before.deleted || after.authEpoch != before.authEpoch) {
+			if _, e = tx.ExecContext(ctx, "UPDATE tickets SET due=? WHERE folder=? AND due>? AND (NOT writing OR ?)", nowNs, id, nowNs, after.deleted); e != nil {
+				return nil, e
+			}
+		}
+		if !ok {
+			changed[id] = 0
+			continue
+		}
+		if before == after {
+			continue
+		}
+		if before.deleted != after.deleted || before.authEpoch != after.authEpoch || before.owner != after.owner || after.version <= before.version {
+			changed[id] = 0
+		} else {
+			changed[id] = after.version
 		}
 	}
 	for id := range beforeFolders {
 		if _, ok := m.Folders[id]; !ok {
-			changed[id] = true
+			changed[id] = 0
 		}
 	}
-
-	for id, data := range next["grants"] {
-		if !bytes.Equal(data, old["grants"][id]) {
-			changed[id[:32]] = true
+	if m.grantsLoaded {
+		for id, data := range next["grants"] {
+			if !bytes.Equal(data, old["grants"][id]) {
+				changed[id[:32]] = 0
+			}
 		}
-	}
-	for id := range old["grants"] {
-		if _, ok := next["grants"][id]; !ok {
-			changed[id[:32]] = true
+		for id := range old["grants"] {
+			if _, ok := next["grants"][id]; !ok {
+				changed[id[:32]] = 0
+			}
 		}
 	}
 	return changed, nil

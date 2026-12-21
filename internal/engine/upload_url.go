@@ -32,6 +32,9 @@ const directWriter = "direct"
 // window allows for.
 const directRate = 256 << 10
 
+// directStoreTimeout bounds provider calls that sign or verify direct uploads.
+var directStoreTimeout = 30 * time.Second
+
 // directWindow is how long a direct upload of size bytes may run after its
 // URL is issued: ttl to start, plus the time size takes at directRate.
 func directWindow(ttl time.Duration, size int64) time.Duration {
@@ -68,7 +71,9 @@ func (s *Server) UploadURL(ctx context.Context, p Principal, id string, provided
 	ttl := s.reservationTTL()
 	// Signed before the claim: a URL nobody receives is harmless, and a
 	// refusal leaves the ticket free for Upload.
-	u, h, e := store.UploadURL(ctx, id, t.BlobID, t.SealedSize, ttl)
+	signCtx, cancel := context.WithTimeout(ctx, directStoreTimeout)
+	u, h, e := store.UploadURL(signCtx, id, t.BlobID, t.SealedSize, ttl)
+	cancel()
 	if e != nil || u == "" {
 		return DirectUpload{}, ctx.Err()
 	}
@@ -151,7 +156,9 @@ func (s *Server) UploadDone(ctx context.Context, p Principal, id string, provide
 	if !ok || !t.Writing || t.Writer != directWriter {
 		return ErrInvalid
 	}
-	n, e := store.Uploaded(ctx, id, t.BlobID)
+	checkCtx, cancel := context.WithTimeout(ctx, directStoreTimeout)
+	n, e := store.Uploaded(checkCtx, id, t.BlobID)
+	cancel()
 	if e != nil && !errors.Is(e, os.ErrNotExist) {
 		// The store could not say. The ticket stands, so the sender may ask again.
 		if ctx.Err() != nil {

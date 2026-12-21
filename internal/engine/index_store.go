@@ -27,9 +27,10 @@ CREATE TABLE IF NOT EXISTS entries (dir INTEGER NOT NULL,name TEXT NOT NULL,data
 
 // Record layout: codec version, little-endian uint16 flags, uvarint Version,
 // Size, and Mode, then the fields whose flags are set, in flag order: raw
-// Hash, raw Blob, uvarint Dev and Inode, and the Local alias as a uvarint
-// length and its bytes. An optional field is present exactly when it is
-// nonzero (Local: when it differs from Path), so every entry has one encoding.
+// Hash, raw Blob, uvarint Dev and Inode, the Local alias as a uvarint
+// length and its bytes, and zigzag varint Mtime and Ctime. An optional field
+// is present exactly when it is nonzero (Local: when it differs from Path), so
+// every entry has one encoding.
 const indexCodec = 1
 
 const (
@@ -42,7 +43,8 @@ const (
 	entryBlob
 	entryDevice
 	entryLocal
-	entryFlags = entryLocal<<1 - 1
+	entrySignature
+	entryFlags = entrySignature<<1 - 1
 )
 
 func indexCorrupt(why string) error {
@@ -60,12 +62,12 @@ func encodeIndexEntry(v IndexEntry) ([]byte, error) {
 		return nil, indexCorrupt("entry has a negative size")
 	}
 	var flags uint16
-	for n, set := range [...]bool{v.Deleted, v.Awaiting, v.Placeholder, v.RemoteOnly, v.Directory, v.Hash != [32]byte{}, v.Blob != [16]byte{}, v.Dev != 0 || v.Inode != 0, v.Local != v.Path} {
+	for n, set := range [...]bool{v.Deleted, v.Awaiting, v.Placeholder, v.RemoteOnly, v.Directory, v.Hash != [32]byte{}, v.Blob != [16]byte{}, v.Dev != 0 || v.Inode != 0, v.Local != v.Path, v.Mtime != 0 || v.Ctime != 0} {
 		if set {
 			flags |= 1 << n
 		}
 	}
-	b := make([]byte, 0, 3+3*binary.MaxVarintLen64+len(v.Hash)+len(v.Blob))
+	b := make([]byte, 0, 3+5*binary.MaxVarintLen64+len(v.Hash)+len(v.Blob))
 	b = append(b, indexCodec)
 	b = binary.LittleEndian.AppendUint16(b, flags)
 	b = binary.AppendUvarint(b, v.Version)
@@ -84,6 +86,10 @@ func encodeIndexEntry(v IndexEntry) ([]byte, error) {
 	if flags&entryLocal != 0 {
 		b = binary.AppendUvarint(b, uint64(len(v.Local)))
 		b = append(b, v.Local...)
+	}
+	if flags&entrySignature != 0 {
+		b = binary.AppendVarint(b, v.Mtime)
+		b = binary.AppendVarint(b, v.Ctime)
 	}
 	return b, nil
 }
@@ -105,6 +111,15 @@ func decodeIndexEntry(p string, b []byte) (IndexEntry, error) {
 	next := func() uint64 {
 		v, n := binary.Uvarint(b)
 		if n <= 0 || n != len(binary.AppendUvarint(nil, v)) {
+			ok = false
+			return 0
+		}
+		b = b[n:]
+		return v
+	}
+	nextSigned := func() int64 {
+		v, n := binary.Varint(b)
+		if n <= 0 || n != len(binary.AppendVarint(nil, v)) {
 			ok = false
 			return 0
 		}
@@ -151,6 +166,13 @@ func decodeIndexEntry(p string, b []byte) (IndexEntry, error) {
 		v.Local, b = string(b[:n]), b[n:]
 		if _, e := NormalizePath(v.Local); e != nil || v.Local == p {
 			return IndexEntry{}, indexCorrupt("entry has an invalid local path")
+		}
+	}
+	if flags&entrySignature != 0 {
+		v.Mtime = nextSigned()
+		v.Ctime = nextSigned()
+		if !ok || v.Mtime == 0 && v.Ctime == 0 {
+			return IndexEntry{}, indexCorrupt("entry has an invalid signature")
 		}
 	}
 	if len(b) != 0 {
@@ -377,6 +399,38 @@ func loadIndex(db *sql.DB, fn func(IndexEntry) error) error {
 		return e
 	}
 	defer rows.Close()
+	const loadChunk = 1024
+	batch := make([]IndexEntry, 0, loadChunk)
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		total := 0
+		for _, v := range batch {
+			total += len(v.Path)
+		}
+		var slab strings.Builder
+		slab.Grow(total)
+		for _, v := range batch {
+			slab.WriteString(v.Path)
+		}
+		packed := slab.String()
+		off := 0
+		for _, v := range batch {
+			n := len(v.Path)
+			p := packed[off : off+n]
+			off += n
+			if v.Local == v.Path {
+				v.Local = p
+			}
+			v.Path = p
+			if err := fn(v); err != nil {
+				return err
+			}
+		}
+		batch = batch[:0]
+		return nil
+	}
 	for rows.Next() {
 		var id int64
 		var name string
@@ -392,11 +446,17 @@ func loadIndex(db *sql.DB, fn func(IndexEntry) error) error {
 		if e != nil {
 			return e
 		}
-		if e = fn(v); e != nil {
-			return e
+		batch = append(batch, v)
+		if len(batch) == loadChunk {
+			if e = flush(); e != nil {
+				return e
+			}
 		}
 	}
-	return rows.Err()
+	if e = rows.Err(); e != nil {
+		return e
+	}
+	return flush()
 }
 
 // LoadIndex reads a replica's index.sqlite for diagnostics and tests. It
@@ -573,4 +633,60 @@ func storeIndex(ctx context.Context, db *sql.DB, store []IndexEntry, del []strin
 		return e
 	}
 	return tx.Commit()
+}
+
+type tombstoneReader struct {
+	ctx  context.Context
+	db   *sql.DB
+	stmt *sql.Stmt
+}
+
+func (t *tombstoneReader) version(pid string) (uint64, error) {
+	if t.stmt == nil {
+		s, e := t.db.PrepareContext(t.ctx, "SELECT version FROM tombstones WHERE id=?")
+		if e != nil {
+			return 0, e
+		}
+		t.stmt = s
+	}
+	var v uint64
+	e := t.stmt.QueryRowContext(t.ctx, pid).Scan(&v)
+	if errors.Is(e, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return v, e
+}
+
+func (t *tombstoneReader) close() {
+	if t.stmt != nil {
+		t.stmt.Close()
+		t.stmt = nil
+	}
+}
+
+func (r *Replica) uploadBase(p, pid string, tombs *tombstoneReader) (uint64, error) {
+	entry, known := r.index[p]
+	base := entry.Version
+	if !known || entry.Deleted {
+		tv, e := tombs.version(pid)
+		if e != nil {
+			return 0, e
+		}
+		base = max(base, tv)
+	}
+	if pending, ok := r.quarantine[pid]; ok {
+		base = max(base, pending.Version)
+	}
+	return base, nil
+}
+
+func loadHorizon(db *sql.DB) uint64 {
+	var h uint64
+	_ = db.QueryRow("SELECT value FROM config WHERE key='horizon'").Scan(&h)
+	return h
+}
+
+func storeHorizon(tx *sql.Tx, h uint64) error {
+	_, e := tx.Exec("INSERT INTO config(key,value) VALUES('horizon',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", h)
+	return e
 }

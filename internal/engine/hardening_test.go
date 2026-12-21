@@ -471,14 +471,13 @@ func TestUnignoreAfterRestart(t *testing.T) {
 	}
 }
 
-type failFirstUpload struct {
+type failPathUpload struct {
 	Client
-	failed bool
+	pathID string
 }
 
-func (c *failFirstUpload) Upload(ctx context.Context, id string, t Ticket, r io.Reader) error {
-	if !c.failed {
-		c.failed = true
+func (c *failPathUpload) Upload(ctx context.Context, id string, t Ticket, r io.Reader) error {
+	if t.PathID == c.pathID {
 		_, _ = io.Copy(io.Discard, r)
 		return ErrInvalid
 	}
@@ -489,7 +488,8 @@ func TestOneFailedUploadDoesNotBlockOtherTransfers(t *testing.T) {
 	base := s.Client(owner)
 	f, k := folderFor(t, base, Limits{})
 	put(t, base, f, k, "download", 0, []byte("remote"))
-	c := &failFirstUpload{Client: base}
+	pid, _ := PathID(k, f.ID, "a-fails")
+	c := &failPathUpload{Client: base, pathID: pid}
 	r := replicaFor(t, c, f, k, "failure", true)
 	writeLocal(t, r, "a-fails", "kept")
 	writeLocal(t, r, "b-succeeds", "sent")

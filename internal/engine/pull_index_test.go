@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 )
 
@@ -169,11 +168,19 @@ func TestPlaceholderBatchesStayBounded(t *testing.T) {
 	original := syncDirectoryFile
 	defer func() { syncDirectoryFile = original }()
 	var counts []int
-	syncDirectoryFile = func(file *os.File) error { counts = append(counts, indexRowCount(t, r)); return original(file) }
+	// Deferred rows may already be indexed. Count real placeholders at each sync.
+	syncDirectoryFile = func(file *os.File) error {
+		paths, err := filepath.Glob(filepath.Join(r.dir, "f????"))
+		if err != nil {
+			return err
+		}
+		counts = append(counts, len(paths))
+		return original(file)
+	}
 	if e := r.Sync(syncCtx); e != nil {
 		t.Fatal(e)
 	}
-	if !reflect.DeepEqual(counts, []int{0, 1000}) || indexRowCount(t, r) != 1001 {
+	if len(counts) != 2 || counts[0] < 1 || counts[0] > 1000 || counts[1] != 1001 || counts[1]-counts[0] > 1000 || indexRowCount(t, r) != 1001 {
 		t.Fatal("unexpected publication batches", counts, indexRowCount(t, r))
 	}
 }

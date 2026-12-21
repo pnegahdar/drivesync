@@ -115,7 +115,7 @@ func placeholderIn(d *verifiedDir, name string, reusable func(os.FileInfo) bool)
 func (r *Replica) inspectPlaceholder(p, local string, info os.FileInfo) (LocalFile, bool, error) {
 	v := LocalFile{Path: p, Local: local}
 	if i, ok := r.index[p]; ok && i.Local == local && r.ownsPlaceholder(i, info) {
-		v.Hash = i.hashString()
+		v.Hash = i.Hash
 		v.Size = i.Size
 		v.Mode = i.Mode
 		return v, true, nil
@@ -126,7 +126,7 @@ func (r *Replica) inspectPlaceholder(p, local string, info os.FileInfo) (LocalFi
 		}
 		if i, ok := r.placeholderSources[inodeOf(info)]; ok {
 			r.placeholderMoved[p] = i
-			v.Hash = i.hashString()
+			v.Hash = i.Hash
 			v.Size = i.Size
 			v.Mode = i.Mode
 			return v, true, nil
@@ -248,12 +248,19 @@ func (r *Replica) publishPlaceholder(ctx context.Context, i IndexEntry, local st
 		return nil
 	}
 	r.guidesDirty = true
-	if e = r.save(IndexEntry{Path: i.Path, Local: local, Hash: i.Hash, Version: i.Version, Mode: r.localMode(local, false), Size: i.Size}); e != nil {
+	_, hadRetry := r.retryRows[row.PathID]
+	_, hadQuarantine := r.quarantine[row.PathID]
+	if (hadRetry || hadQuarantine) && r.pullIndex != nil {
+		r.pullIndex.deletePending(row.PathID)
+	}
+	if e = r.save(r.stampFile(IndexEntry{Path: i.Path, Local: local, Hash: i.Hash, Version: i.Version, Mode: r.localMode(local, false), Size: i.Size})); e != nil {
 		return e
 	}
 	r.dropRetry(row.PathID)
 	delete(r.quarantine, row.PathID)
-	_, e = r.db.Exec("DELETE FROM pending WHERE id=?", row.PathID)
+	if (hadRetry || hadQuarantine) && r.pullIndex == nil {
+		_, e = r.db.Exec("DELETE FROM pending WHERE id=?", row.PathID)
+	}
 	return e
 }
 func (r *Replica) placeholderRetry(i IndexEntry, e error) {
@@ -285,6 +292,12 @@ func (r *Replica) placeholderRetry(i IndexEntry, e error) {
 	r.addError(fmt.Errorf("fetch %s: %w", i.Path, e))
 }
 func (r *Replica) hydrateRequested(ctx context.Context, scope *scanScope) error {
+	return r.withPullBatch(ctx, func() error {
+		return r.hydrateRequestedBatched(ctx, scope)
+	})
+}
+
+func (r *Replica) hydrateRequestedBatched(ctx context.Context, scope *scanScope) error {
 	present := map[string]bool{".": true}
 	if !r.opts.OnDemand {
 		dirs := []IndexEntry{}
@@ -321,11 +334,17 @@ func (r *Replica) hydrateRequested(ctx context.Context, scope *scanScope) error 
 			}
 		}
 	}
-	for p := range r.placeholderPaths {
-		i := r.index[p]
-		if i.Placeholder && !i.Deleted && (!i.RemoteOnly || !r.opts.OnDemand) &&
-			(!scoped || due[p] || scope.includesFolder(path.Dir(i.Local))) {
-			ordered = append(ordered, i)
+	sets := []map[string]struct{}{r.placeholderPaths}
+	if !r.opts.OnDemand {
+		sets = append(sets, r.remoteOnlyPaths)
+	}
+	for _, set := range sets {
+		for p := range set {
+			i := r.index[p]
+			if i.Placeholder && !i.Deleted && (!i.RemoteOnly || !r.opts.OnDemand) &&
+				(!scoped || due[p] || scope.includesFolder(path.Dir(i.Local))) {
+				ordered = append(ordered, i)
+			}
 		}
 	}
 	// Keep each parent contiguous so a scan of more than 64 folders does not
@@ -470,12 +489,11 @@ func (r *Replica) movePlaceholder(row Row, m FileMetadata, old IndexEntry, local
 		return e
 	}
 	old.Deleted = true
+	old.Mtime, old.Ctime = 0, 0
 	old.Version = row.Version
 	if e := r.save(old); e != nil {
 		return e
 	}
-	pid, _ := r.crypto.pathID(old.Path)
-	r.tombstones[pid] = row.Version
 	old.Path = m.Path
 	old.Local = local
 	old.Deleted = false

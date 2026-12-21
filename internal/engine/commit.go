@@ -82,6 +82,11 @@ func (b blobSizes) of(t Ticket) (int64, error) {
 // there, with the verdict it always had. A ticket still present there has
 // kept its blob from collection since this read.
 func (s *Server) commitSizes(ctx context.Context, p Principal, id string, mut []Mutation) (blobSizes, error) {
+	sizes, _, _, err := s.commitSizesAndHint(ctx, p, id, mut)
+	return sizes, err
+}
+
+func (s *Server) commitSizesAndHint(ctx context.Context, p Principal, id string, mut []Mutation) (blobSizes, Principal, bool, error) {
 	ids := []string{}
 	for _, v := range mut {
 		if !v.Deleted {
@@ -89,11 +94,15 @@ func (s *Server) commitSizes(ctx context.Context, p Principal, id string, mut []
 		}
 	}
 	if len(ids) == 0 || !validBatch(mut) {
-		return nil, nil
+		return nil, Principal{}, false, nil
 	}
 	var tickets []Ticket
+	var quotaOwner Principal
+	var needQuota bool
 	selectTickets := func(m *Metadata) error {
 		tickets = nil
+		quotaOwner = Principal{}
+		needQuota = false
 		f, e := access(m, p, id, true, false)
 		if e != nil {
 			return e
@@ -113,6 +122,10 @@ func (s *Server) commitSizes(ctx context.Context, p Principal, id string, mut []
 			found = append(found, t)
 		}
 		tickets = found
+		if !f.Allocated {
+			quotaOwner = f.Folder.Owner
+			needQuota = true
+		}
 		return nil
 	}
 	var e error
@@ -125,7 +138,7 @@ func (s *Server) commitSizes(ctx context.Context, p Principal, id string, mut []
 		e = s.read(scoped, p, id, selectTickets)
 	}
 	if e != nil {
-		return nil, e
+		return nil, Principal{}, false, e
 	}
 	// Paths are unique and a ticket names one path, so no blob repeats.
 	read := make([]blobSize, len(tickets))
@@ -141,7 +154,7 @@ func (s *Server) commitSizes(ctx context.Context, p Principal, id string, mut []
 				blob := tickets[i].BlobID
 				n, e := int64(0), sizing.Err()
 				if e == nil {
-					n, e = bounded(sizing, s, func(c context.Context) (int64, error) { return s.Blobs.Size(c, id, blob) })
+					n, e = bounded(sizing, s.sizeHooks, func(c context.Context) (int64, error) { return s.Blobs.Size(c, id, blob) })
 				}
 				if e != nil && !errors.Is(e, os.ErrNotExist) {
 					// The batch can't commit now, so the rest need no answer.
@@ -157,14 +170,14 @@ func (s *Server) commitSizes(ctx context.Context, p Principal, id string, mut []
 	for i, t := range tickets {
 		sizes[t.ID] = read[i]
 	}
-	return sizes, nil
+	return sizes, quotaOwner, needQuota, nil
 }
 
 // uploadAgain answers a repeated upload whose first copy landed. The stored
 // blob stands: this body is read to its exact end, so the sender finishes, and
 // dropped.
 func (s *Server) uploadAgain(ctx context.Context, p Principal, id string, t Ticket, r io.Reader) error {
-	guard := &renewingReader{r: r, now: s.now, renew: func() error { return s.renew(ctx, p, id, t.ID) }}
+	guard := &renewingReader{r: r, now: s.now, checked: s.now(), renew: func() error { return s.renew(ctx, p, id, t.ID) }}
 	n, e := io.Copy(io.Discard, &exactReader{r: guard, left: t.SealedSize})
 	if e != nil {
 		return e

@@ -20,13 +20,15 @@ import (
 )
 
 type FolderRecord struct {
-	AuthEpoch     string
-	Folder        Folder
-	Grants        map[string]Role `json:"-"`
-	Allocated     bool
-	Deleted       bool
-	FileUsage     Usage
-	TransferUsage Usage
+	AuthEpoch       string
+	Folder          Folder
+	Grants          map[string]Role `json:"-"`
+	Allocated       bool
+	Deleted         bool
+	FileUsage       Usage
+	TransferUsage   Usage
+	SnapshotVersion uint64 `json:",omitempty"`
+	SnapshotHorizon uint64 `json:",omitempty"`
 }
 type Garbage struct {
 	FolderID, BlobID string
@@ -45,23 +47,28 @@ type Metadata struct {
 	Tickets           map[string]Ticket
 	Garbage           map[string]Garbage
 	Accounts          map[string]Account
+	loadAccount       func(key string) (Account, error)
+	accountsLoaded    map[string]bool
+	hasQuotaPolicy    bool
+	quotas            map[Principal]Quota
 	selected          map[string]Usage
 	baseline          map[string]Account
 	filesLoaded       bool
+	grantsLoaded      bool
 	transfersPartial  bool
 	selectedTransfers map[string]Usage
 	ctx               context.Context
 }
 
 func newMetadata() *Metadata {
-	return &Metadata{Folders: map[string]FolderRecord{}, Files: map[string]map[string]Row{}, Tickets: map[string]Ticket{}, Garbage: map[string]Garbage{}, Accounts: map[string]Account{}, baseline: map[string]Account{}, filesLoaded: true}
+	return &Metadata{Folders: map[string]FolderRecord{}, Files: map[string]map[string]Row{}, Tickets: map[string]Ticket{}, Garbage: map[string]Garbage{}, Accounts: map[string]Account{}, baseline: map[string]Account{}, filesLoaded: true, grantsLoaded: true}
 }
 
 // MetaStore serializes transactions across all server instances sharing it. A callback's
 // error rolls back every change. Implementations must never expose state after a callback.
-// For writes, load scoped records and owner Accounts, call Metadata.Prepare,
-// then the callback and Metadata.Finish; persist changes atomically. With Paths
-// selected, Files contains only those rows and FileUsage is the full cache.
+// For writes, load scoped records and any touched owner Accounts on demand, call
+// Metadata.Prepare, then the callback and Metadata.Finish; persist changes atomically.
+// With Paths selected, Files contains only those rows and FileUsage is the full cache.
 // ReadOnly scopes use an independent snapshot and never persist the callback.
 // Private account totals must not require account-wide rows.
 type MetaStore interface {
@@ -94,49 +101,9 @@ func OpenSQLiteMetaStore(name string) (*SQLiteMetaStore, error) {
 		return nil, e
 	}
 	db.SetMaxOpenConns(1)
-	for _, q := range []string{
-		// Default cache is 2MiB and autocheckpoint is 1000 pages. A garbage backlog
-		// larger than that misses the cache and checkpoints mid-pass, so time per
-		// row grows with the table. 16MiB and a 40MiB WAL threshold keep one pass linear.
-		"PRAGMA journal_mode=WAL", "PRAGMA busy_timeout=10000", "PRAGMA synchronous=FULL",
-		"PRAGMA cache_size=-16384", "PRAGMA wal_autocheckpoint=10000",
-		`CREATE TABLE IF NOT EXISTS folders (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', live INTEGER NOT NULL DEFAULT 1, data BLOB NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS grants (folder TEXT NOT NULL, principal TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(folder,principal))`,
-		`CREATE INDEX IF NOT EXISTS grants_principal ON grants(principal,folder)`,
-		`CREATE INDEX IF NOT EXISTS folders_owner ON folders(owner)`,
-		`CREATE TABLE IF NOT EXISTS files (folder TEXT NOT NULL, path TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(folder,path))`,
-		`CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, folder TEXT NOT NULL, data BLOB NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS garbage (id TEXT PRIMARY KEY, folder TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, writing INTEGER NOT NULL DEFAULT 0, data BLOB NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS settings (id TEXT PRIMARY KEY, value BYTEA NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, data BLOB NOT NULL)`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS folder_names ON folders(owner, name) WHERE live<>0`,
-		`CREATE INDEX IF NOT EXISTS tickets_folder ON tickets(folder,id)`,
-		`CREATE INDEX IF NOT EXISTS tickets_path ON tickets(folder,json_extract(data,'$.PathID'))`,
-		`CREATE INDEX IF NOT EXISTS garbage_folder ON garbage(folder,id)`,
-		`CREATE INDEX IF NOT EXISTS files_version ON files(folder,json_extract(data,'$.Version'),path)`,
-		`CREATE INDEX IF NOT EXISTS files_tombstones ON files(json_extract(data,'$.DeletedAt'),folder) WHERE json_extract(data,'$.Deleted')=1`,
-		`CREATE INDEX IF NOT EXISTS files_blob ON files(folder,json_extract(data,'$.BlobID'))`,
-	} {
-		if _, e = db.Exec(q); e != nil {
-			db.Close()
-			return nil, e
-		}
-	}
-	// Databases created before these columns still open. Fresh databases already
-	// have them, so the duplicate-column error is expected. Writing is backfilled
-	// only when the column is new; afterwards the column is authoritative.
-	if _, e = db.Exec(`ALTER TABLE garbage ADD COLUMN size INTEGER NOT NULL DEFAULT 0`); e != nil && !strings.Contains(strings.ToLower(e.Error()), "duplicate column") {
+	if e = initSQLiteSchema(db); e != nil {
 		db.Close()
 		return nil, e
-	}
-	if _, e = db.Exec(`ALTER TABLE garbage ADD COLUMN writing INTEGER NOT NULL DEFAULT 0`); e != nil && !strings.Contains(strings.ToLower(e.Error()), "duplicate column") {
-		db.Close()
-		return nil, e
-	} else if e == nil {
-		if _, e = db.Exec(`UPDATE garbage SET writing=1 WHERE json_extract(data,'$.Writing')=1`); e != nil {
-			db.Close()
-			return nil, e
-		}
 	}
 	key, e := loadCreationKey(context.Background(), db, "settings")
 	if e != nil {
@@ -185,7 +152,7 @@ func (s *SQLiteMetaStore) Close() error {
 }
 
 // Scope describes the records needed by a metadata transaction. Folder operations
-// select only Folder and its primary owner counter; an empty Folder lists visible
+// select only Folder (loading its primary owner counter only when touched); an empty Folder lists visible
 // definitions or creates one. A nonnil Paths selects only those file rows
 // (empty means none); nil loads all unless NoFiles is set. A nonnil Blobs
 // selects only the file rows and tickets naming those blobs. ReadOnly callbacks
@@ -203,6 +170,7 @@ type Scope struct {
 	Garbage     []string
 	Write       bool
 	Owner       bool
+	Now         time.Time
 }
 type scopeKey struct{}
 
@@ -252,8 +220,8 @@ func (s *SQLiteMetaStore) Transaction(ctx context.Context, fn func(*Metadata) er
 	if e = tx.Commit(); e != nil {
 		return e
 	}
-	for id := range changed {
-		s.wakes.notify(id)
+	for id, v := range changed {
+		s.wakes.notify(id, v)
 	}
 	return nil
 }
@@ -510,7 +478,7 @@ func (s *SQLiteMetaStore) authorize(ctx context.Context, p Principal, id string,
 		query += ` AND t.id IS NOT NULL`
 	}
 	if blob != "" {
-		query += ` AND EXISTS(SELECT 1 FROM files r WHERE r.folder=f.id AND json_extract(r.data,'$.BlobID')=? AND json_extract(r.data,'$.Deleted')=0)`
+		query += ` AND EXISTS(SELECT 1 FROM files r WHERE r.folder=f.id AND r.blob=? AND NOT r.deleted)`
 		args = append(args, blob)
 	}
 	if e := s.reads.QueryRowContext(ctx, query, args...).Scan(&roleJSON, &ticketJSON); e != nil {
@@ -557,11 +525,33 @@ func (s *SQLiteMetaStore) folderVersion(ctx context.Context, p Principal, id str
 		return 0, ErrDenied
 	}
 	var version uint64
-	e := s.reads.QueryRowContext(ctx, `SELECT json_extract(f.data,'$.Folder.Version') FROM grants g JOIN folders f ON f.id=g.folder WHERE g.folder=? AND g.principal=? AND json_extract(g.data,'$') IN ('owner','writer','reader')`, id, principalKey(p)).Scan(&version)
+	e := s.reads.QueryRowContext(ctx, `SELECT COALESCE(f.version, 0) FROM grants g JOIN folders f ON f.id=g.folder WHERE g.folder=? AND g.principal=? AND f.live<>0 AND json_extract(g.data,'$') IN ('owner','writer','reader')`, id, principalKey(p)).Scan(&version)
 	if errors.Is(e, sql.ErrNoRows) {
 		return 0, ErrDenied
 	}
 	return version, e
+}
+
+func (s *SQLiteMetaStore) folderQuotaOwner(ctx context.Context, p Principal, id string) (Principal, bool, error) {
+	if !p.valid() || !validID(id) {
+		return Principal{}, false, nil
+	}
+	var ownerKey string
+	var allocated bool
+	var roleData []byte
+	err := s.reads.QueryRowContext(ctx, `SELECT f.owner, COALESCE(f.allocated, false), g.data FROM folders f JOIN grants g ON g.folder=f.id WHERE f.id=? AND g.principal=? AND f.live<>0`, id, principalKey(p)).Scan(&ownerKey, &allocated, &roleData)
+	if err != nil || allocated {
+		return Principal{}, false, nil
+	}
+	var role Role
+	if json.Unmarshal(roleData, &role) != nil || (role != Owner && role != Writer) {
+		return Principal{}, false, nil
+	}
+	var owner Principal
+	if json.Unmarshal([]byte(ownerKey), &owner) != nil {
+		return Principal{}, false, nil
+	}
+	return owner, true, nil
 }
 
 type sqlQueryer interface {
@@ -612,7 +602,7 @@ func (s *SQLiteMetaStore) changesPage(ctx context.Context, p Principal, id strin
 	if e != nil {
 		return Delta{}, e
 	}
-	query := `SELECT data FROM files WHERE folder=? AND json_extract(data,'$.Version')>? AND json_extract(data,'$.Version')<=? AND (json_extract(data,'$.Version')>? OR (json_extract(data,'$.Version')=? AND path>?)) ORDER BY json_extract(data,'$.Version'),path LIMIT 513`
+	query := `SELECT data FROM files WHERE folder=? AND version>? AND version<=? AND (version>? OR (version=? AND path>?)) ORDER BY version,path LIMIT 513`
 	args := []any{id, after, until, mode.version, mode.version, mode.path}
 	if mode.full {
 		query = `SELECT data FROM files WHERE folder=? AND path>? ORDER BY path LIMIT 513`
@@ -817,6 +807,9 @@ func execIn(ctx context.Context, tx sqlTx, prefix string, args []any) error {
 // Bounded parameterized batches preserve the transaction boundary and avoid
 // preparing/executing a statement for every fixture or multi-path commit row.
 func writeValues(ctx context.Context, tx sqlTx, prefix, suffix string, width int, args []any) error {
+	if b, ok := tx.(boundTx); ok && b.dollar {
+		return writePostgresValues(ctx, tx, prefix, suffix, width, args)
+	}
 	for len(args) > 0 {
 		n := min(len(args), 256*width)
 		values := strings.TrimSuffix(strings.Repeat("("+strings.TrimSuffix(strings.Repeat("?,", width), ",")+"),", n/width), ",")

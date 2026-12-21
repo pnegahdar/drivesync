@@ -21,6 +21,11 @@ func (i IndexEntry) hashString() string {
 	return hex.EncodeToString(i.Hash[:])
 }
 
+// memo returns the indexed hash when the file's stat still matches what was hashed.
+func (i IndexEntry) memo(sig fileSignature) ([32]byte, bool) {
+	return i.Hash, !i.Deleted && !i.Directory && !i.Placeholder && i.Mtime != 0 && i.Inode == sig.ino && i.Size == sig.size && i.Mtime == sig.mtime && i.Ctime == sig.ctime
+}
+
 // contentRow reconstructs only the transfer identity. The original remote path
 // remains the AEAD binding even when hydration publishes a moved placeholder.
 func (r *Replica) contentRow(i IndexEntry) Row {
