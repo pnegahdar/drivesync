@@ -1,6 +1,7 @@
 package maintenance
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strconv"
@@ -52,6 +53,20 @@ func victimWrites(t testing.TB, c ds.Client, f ds.Folder, k ds.FolderKey, stop <
 	}
 }
 
+// rowCounter records the most of one folder's rows any transaction loaded.
+type rowCounter struct {
+	ds.MetaStore
+	folder string
+	most   int
+}
+
+func (c *rowCounter) Transaction(ctx context.Context, fn func(*ds.Metadata) error) error {
+	return c.MetaStore.Transaction(ctx, func(m *ds.Metadata) error {
+		c.most = max(c.most, len(m.Files[c.folder]))
+		return fn(m)
+	})
+}
+
 // Another tenant's whole-folder writer transaction (DeleteFolder or
 // CompactTombstones) holds the single SQLite writer for time proportional to
 // that tenant's row count. Victims' write latency grows with it.
@@ -62,7 +77,7 @@ func TestWholeFolderWriterTransactionsStallOtherTenants(t *testing.T) {
 	}
 	for _, op := range []string{"compact", "delete"} {
 		t.Run(op, func(t *testing.T) {
-			s, _, _ := newServer(t)
+			s, m, b := newServer(t)
 			clk := &clock{t: time.Unix(1_800_000_000, 0)}
 			s.Now = clk.Now
 			s.TombstoneTTL = time.Hour
@@ -82,6 +97,10 @@ func TestWholeFolderWriterTransactionsStallOtherTenants(t *testing.T) {
 				clk.Add(time.Hour + time.Second)
 				// One fresh tombstone keeps every later GC pass selecting this folder.
 			}
+			// The same store through a server that counts each transaction's rows.
+			rows := &rowCounter{MetaStore: m, folder: ef.ID}
+			counted := ds.NewServer(rows, b)
+			counted.Now, counted.TombstoneTTL = clk.Now, time.Hour
 			stop = make(chan struct{})
 			var wg sync.WaitGroup
 			var worst time.Duration
@@ -92,20 +111,28 @@ func TestWholeFolderWriterTransactionsStallOtherTenants(t *testing.T) {
 			opStart := time.Now()
 			var e error
 			if op == "compact" {
-				e = s.CompactTombstones(bg)
+				e = counted.CompactTombstones(bg)
 			} else {
-				e = s.DeleteFolder(bg, eve, ef.ID)
+				e = counted.DeleteFolder(bg, eve, ef.ID)
 			}
 			opTime := time.Since(opStart)
 			time.Sleep(50 * time.Millisecond)
 			close(stop)
 			wg.Wait()
-			t.Logf("%s of %d other-tenant rows: op=%v err=%v; victim baseline worst=%v, during worst=%v failures=%d", op, n, opTime, e, base, worst, failures)
-			if worst > 20*base+100*time.Millisecond || failures > 0 {
+			t.Logf("%s of %d other-tenant rows: op=%v err=%v, at most %d rows a transaction; victim baseline worst=%v, during worst=%v failures=%d", op, n, opTime, e, rows.most, base, worst, failures)
+			if rows.most > 512 {
+				t.Errorf("one transaction loaded %d of another tenant's %d rows", rows.most, n)
+			}
+			// A write that waits out the operation waits for most of opTime. A slow
+			// runner alone can pass the fixed part of the limit, not that share.
+			if worst > max(20*base+100*time.Millisecond, opTime/4) || failures > 0 {
 				t.Errorf("victim write latency grows with another tenant's rows: %v vs baseline %v (failures %d)", worst, base, failures)
 			}
-			if op == "delete" && e != nil {
-				t.Errorf("owner cannot delete a large folder: %v", e)
+			if e != nil {
+				t.Errorf("%s of a large folder: %v", op, e)
+			}
+			if op == "compact" && rows.most == 0 {
+				t.Error("compaction loaded no rows, so it measured nothing")
 			}
 		})
 	}

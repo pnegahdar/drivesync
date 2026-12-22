@@ -216,6 +216,7 @@ type Replica struct {
 	scans             atomic.Int64
 	visited           atomic.Int64 // entries scans looked at, for tests
 	watcherClose      func()       // guarded by mu
+	watchError        string       // why the root is polled; guarded by mu
 	closed            sync.Once
 }
 
@@ -1077,6 +1078,9 @@ func (r *Replica) syncPass(ctx context.Context, background bool) error {
 	if e == nil {
 		waiting := r.waitingErrors()
 		r.mu.Lock()
+		if r.watchError != "" {
+			waiting = append(waiting, r.watchError)
+		}
 		r.status.Errors = waiting
 		r.status.LastSync = time.Now()
 		r.mu.Unlock()

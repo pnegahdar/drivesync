@@ -309,6 +309,13 @@ func TestLinuxWatcherENOSPC(t *testing.T) {
 			}
 			time.Sleep(15 * time.Millisecond)
 		}
+		// The reason outlives successful passes for as long as the root is polled.
+		if e := r.Sync(syncCtx); e != nil {
+			t.Fatal(e)
+		}
+		if st := r.Status(); st.Watcher != "polling" || !slices.Contains(st.Errors, wantMsg) {
+			t.Fatalf("a successful pass hides why the root is polled: %+v", st)
+		}
 
 		writeTreeFile(t, filepath.Join(dir, "boom", "after.txt"), "recovered")
 		deadline = time.Now().Add(5 * time.Second)

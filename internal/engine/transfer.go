@@ -45,7 +45,10 @@ const (
 	commitBatchLimit             = 256
 	batchSealedLimit       int64 = 32 << 20
 	maxInFlightSealedBytes int64 = batchSealedLimit * 2
+)
 
+// How long a ready batch waits on a slow transfer. Tests change them.
+var (
 	largeIdleFlushDelay = 20 * time.Millisecond
 	smallIdleFlushDelay = 250 * time.Millisecond
 )

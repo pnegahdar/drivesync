@@ -69,9 +69,12 @@ func (r *Replica) start() {
 func (r *Replica) watch() {
 	var mu sync.Mutex
 	installed, failed := false, false
+	r.mu.Lock()
+	r.watchError = ""
+	r.mu.Unlock()
 	failWith := func(err error) {
 		if err != nil {
-			r.addError(err)
+			r.addWatchError(err)
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -92,7 +95,7 @@ func (r *Replica) watch() {
 		vouches = watcherVouches && kind != "polling"
 	}
 	if e != nil {
-		r.addError(e)
+		r.addWatchError(e)
 		if stop != nil {
 			stop()
 			stop = nil
@@ -111,6 +114,15 @@ func (r *Replica) watch() {
 		r.watchFailed()
 	}
 
+}
+
+// addWatchError reports why the root is polled. It stays in Status.Errors
+// through successful passes, until the next watch.
+func (r *Replica) addWatchError(e error) {
+	r.mu.Lock()
+	r.watchError = e.Error()
+	r.mu.Unlock()
+	r.addError(e)
 }
 
 // A lost batch needs one scan. A dead stream needs that scan and every

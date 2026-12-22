@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
@@ -336,6 +337,10 @@ func TestReplicaUploadBatchLimits(t *testing.T) {
 		{"sealed bytes", 3, 12 << 20, []int{2, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// A slow transfer flushes what is ready; only the limits may here.
+			large, small := largeIdleFlushDelay, smallIdleFlushDelay
+			largeIdleFlushDelay, smallIdleFlushDelay = time.Minute, time.Minute
+			t.Cleanup(func() { largeIdleFlushDelay, smallIdleFlushDelay = large, small })
 			s, _ := testServer(t)
 			c := &uploadBatchRecorder{Client: s.Client(owner)}
 			f, key := folderFor(t, c, Limits{})
