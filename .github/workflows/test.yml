@@ -3,6 +3,30 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  # The engine's tests outlast one package's time limit on a shared runner.
+  # Each part gets its own runner, so timing probes don't compete.
+  engine:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ubuntu-latest sqlite, macos-latest sqlite, ubuntu-latest postgres]
+        part: [1, 2, 3]
+        include:
+          - {target: ubuntu-latest sqlite, os: ubuntu-latest, store: sqlite}
+          - {target: macos-latest sqlite, os: macos-latest, store: sqlite}
+          - {target: ubuntu-latest postgres, os: ubuntu-latest, store: postgres}
+    name: ${{ matrix.target }} engine ${{ matrix.part }}/3
+    runs-on: ${{ matrix.os }}
+    env:
+      DRIVESYNC_STORE: ${{ matrix.store }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: .github/engine-part.sh ${{ matrix.part }} 3 -race -count=1 -timeout=900s
+      - run: CGO_ENABLED=0 .github/engine-part.sh ${{ matrix.part }} 3 -count=1 -timeout=900s
   test:
     strategy:
       fail-fast: false
@@ -26,8 +50,12 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - run: go test -race ./... -count=1 -timeout=900s
-      - run: CGO_ENABLED=0 go test ./... -count=1 -timeout=900s
+      - name: Every package but the engine
+        shell: bash # with pipefail
+        run: |
+          go list ./... | grep -v '/internal/engine$' > "$RUNNER_TEMP/packages"
+          go test -race $(cat "$RUNNER_TEMP/packages") -count=1 -timeout=900s
+          CGO_ENABLED=0 go test $(cat "$RUNNER_TEMP/packages") -count=1 -timeout=900s
       - name: Native watcher (FSEvents / inotify)
         run: go test -race ./internal/engine -run '^TestWatcherPropagation$' -count=1 -v
       - name: Fuzz

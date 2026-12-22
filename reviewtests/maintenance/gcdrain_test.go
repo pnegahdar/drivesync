@@ -14,18 +14,13 @@ import (
 func randomHex(i int) string { return fmt.Sprintf("%032x", 1<<40+i) }
 
 type drainResult struct {
-	n         int
-	pass      time.Duration
-	collected int64
-	worst     time.Duration
+	n      int
+	took   time.Duration
+	passes int
+	worst  time.Duration
 }
 
-func (d drainResult) perItem() time.Duration {
-	if d.collected <= 0 {
-		return d.pass
-	}
-	return d.pass / time.Duration(d.collected)
-}
+func (d drainResult) perItem() time.Duration { return d.took / time.Duration(d.n) }
 
 // A garbage backlog must drain in linear time. Each batch loads only the
 // garbage it deletes and releases the global writer before the next batch, so
@@ -45,16 +40,13 @@ func TestGarbageBacklogDrainIsQuadraticAndHoldsWriter(t *testing.T) {
 	small := measureDrain(t, smallN, false)
 	large := measureDrain(t, largeN, false)
 	held := measureDrain(t, largeN, true)
-	t.Logf("garbage backlog %d: pass %v collected %d (%v/item)", small.n, small.pass, small.collected, small.perItem())
-	t.Logf("garbage backlog %d: pass %v collected %d (%v/item)", large.n, large.pass, large.collected, large.perItem())
-	t.Logf("garbage backlog %d with a competing writer: pass %v collected %d victim %v", held.n, held.pass, held.collected, held.worst)
-	if small.collected < int64(small.n)/2 || large.collected < int64(large.n)/2 || held.collected < int64(held.n)/2 {
-		t.Fatalf("GC pass did not collect half the backlog: %d/%d, %d/%d, and %d/%d", small.collected, small.n, large.collected, large.n, held.collected, held.n)
-	}
+	t.Logf("garbage backlog %d: %v in %d passes (%v/item)", small.n, small.took, small.passes, small.perItem())
+	t.Logf("garbage backlog %d: %v in %d passes (%v/item)", large.n, large.took, large.passes, large.perItem())
+	t.Logf("garbage backlog %d with a competing writer: %v in %d passes, victim %v", held.n, held.took, held.passes, held.worst)
 	// A quadratic drain makes the larger backlog several times more expensive
 	// per row. Fixed overhead can make the smaller one look slightly worse.
 	if large.perItem() > small.perItem()*2 {
-		t.Errorf("GC time per item grew with backlog: %v at %d rows vs %v at %d", small.perItem(), small.collected, large.perItem(), large.collected)
+		t.Errorf("GC time per item grew with backlog: %v at %d rows vs %v at %d", small.perItem(), small.n, large.perItem(), large.n)
 	}
 	// One page is a few hundred rows. A hold that grows with the whole backlog
 	// is far above this; slow runners still have to stay under it.
@@ -118,23 +110,42 @@ func measureDrain(t *testing.T, g int, compete bool) drainResult {
 			wg.Wait()
 			t.Fatal("victim write did not start")
 		}
-		start := time.Now()
-		_ = s.CollectGarbage(bg) // one maintenance pass (5 s budget)
-		pass := time.Since(start)
+		took, passes, e := drain(s, ev, ef.ID, int64(g))
 		close(stop)
 		wg.Wait()
-		f, e := ev.GetFolder(bg, ef.ID)
 		if e != nil {
 			t.Fatal(e)
 		}
-		return drainResult{n: g, pass: pass, collected: int64(g) - f.Usage.GarbageRows, worst: worst}
+		return drainResult{n: g, took: took, passes: passes, worst: worst}
 	}
-	start := time.Now()
-	_ = s.CollectGarbage(bg) // one maintenance pass (5 s budget)
-	pass := time.Since(start)
-	f, e := ev.GetFolder(bg, ef.ID)
+	took, passes, e := drain(s, ev, ef.ID, int64(g))
 	if e != nil {
 		t.Fatal(e)
 	}
-	return drainResult{n: g, pass: pass, collected: int64(g) - f.Usage.GarbageRows, worst: worst}
+	return drainResult{n: g, took: took, passes: passes}
+}
+
+// drain runs maintenance until none of the folder's left garbage rows remain. A pass ends on a
+// 5 s budget, so how many it takes depends on the machine; each one must
+// collect something, and the next must resume what it left.
+func drain(s *ds.Server, c ds.Client, id string, left int64) (took time.Duration, passes int, e error) {
+	for {
+		start := time.Now()
+		if e = s.CollectGarbage(bg); e != nil {
+			return took, passes, e
+		}
+		took += time.Since(start)
+		passes++
+		f, e := c.GetFolder(bg, id)
+		if e != nil {
+			return took, passes, e
+		}
+		if f.Usage.GarbageRows == 0 {
+			return took, passes, nil
+		}
+		if f.Usage.GarbageRows >= left {
+			return took, passes, fmt.Errorf("GC pass %d collected nothing: %d rows left", passes, f.Usage.GarbageRows)
+		}
+		left = f.Usage.GarbageRows
+	}
 }

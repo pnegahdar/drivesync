@@ -198,11 +198,14 @@ func TestFailingRemoteDeleteBacksOffSurvivesRestartAndCompletes(t *testing.T) {
 		t.Fatal(e)
 	}
 	// A copy of a placeholder, a different empty 0000 file, takes its place.
+	// It exists before the original goes: ext4 gives a new file the inode a
+	// removed one just freed, and then nothing tells the two apart.
 	stuck := filepath.Join(a.dir, "dir", "stuck.md")
-	if e := os.Remove(stuck); e != nil {
+	elsewhere := filepath.Join(d, "copy.md")
+	if e := os.WriteFile(elsewhere, nil, 0); e != nil {
 		t.Fatal(e)
 	}
-	if e := os.WriteFile(stuck, nil, 0); e != nil {
+	if e := os.Rename(elsewhere, stuck); e != nil {
 		t.Fatal(e)
 	}
 	if e := os.RemoveAll(filepath.Join(peer.dir, "dir")); e != nil {

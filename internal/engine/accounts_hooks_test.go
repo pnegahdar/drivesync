@@ -48,12 +48,13 @@ func TestSharedDriveWritesSkipOwnerLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	start := time.Now()
 	if _, e := s.Commit(ctx, owner, b.ID, []Mutation{{PathID: bTicket.PathID, TicketID: bTicket.ID, Metadata: bMeta}}); e != nil {
 		t.Fatalf("shared folder B commit failed while owner lock held: %v", e)
 	}
-	if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
-		t.Fatalf("shared folder B commit took %s while owner lock held, want < 100ms", elapsed)
+	// sideTx still open means the lock was held throughout, so a commit that
+	// needed it could not have finished, however slow the machine is.
+	if _, e := sideTx.ExecContext(ctx, "SELECT 1"); e != nil {
+		t.Fatalf("owner lock was released before shared folder B committed: %v", e)
 	}
 
 	// A private (non-allocated) folder updates the owner account and must wait on lockOwner.
