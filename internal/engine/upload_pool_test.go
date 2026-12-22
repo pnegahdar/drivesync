@@ -111,6 +111,7 @@ func (c *uploadObserverClient) Commit(ctx context.Context, id string, m []Mutati
 }
 
 func TestParallelUploadsKeepRenamePairs(t *testing.T) {
+	fullBatches(t)
 	s, _ := testServer(t)
 	base := s.Client(owner)
 	f, k := folderFor(t, base, Limits{})
@@ -487,7 +488,17 @@ type sealErrReader struct{ err error }
 
 func (e sealErrReader) Read([]byte) (int, error) { return 0, e.err }
 
+// fullBatches stops a transfer that stalls from flushing what is ready, so a
+// test that counts commits sees only the batch limits. It holds until t ends.
+func fullBatches(t *testing.T) {
+	t.Helper()
+	large, small := largeIdleFlushDelay, smallIdleFlushDelay
+	largeIdleFlushDelay, smallIdleFlushDelay = time.Minute, time.Minute
+	t.Cleanup(func() { largeIdleFlushDelay, smallIdleFlushDelay = large, small })
+}
+
 func TestImportFolderParallelBatch256WithoutChunkFlush(t *testing.T) {
+	fullBatches(t)
 	eachTransport(t, func(t *testing.T, s *Server, c Client) {
 		f, k := folderFor(t, c, Limits{})
 		fault := &importFault{Client: c}
