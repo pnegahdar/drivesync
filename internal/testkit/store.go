@@ -5,7 +5,9 @@ package testkit
 
 import (
 	"context"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/pnegahdar/drivesync"
@@ -22,11 +24,27 @@ type EngineStore interface {
 // Postgres reports whether DRIVESYNC_STORE selects Postgres.
 func Postgres() bool { return embedpg.Postgres() }
 
+// storeDir holds an engine store's SQLite file, in memory on Linux. Each commit
+// waits for the disk, and a shared runner's can stall for hundreds of
+// milliseconds, which tests that time one tenant against another would measure.
+func storeDir(t testing.TB) string {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		return t.TempDir()
+	}
+	dir, err := os.MkdirTemp("/dev/shm", "drivesync-")
+	if err != nil {
+		return t.TempDir()
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
 // OpenEngine opens the engine store for this test and closes it on cleanup.
 func OpenEngine(t testing.TB) EngineStore {
 	t.Helper()
 	if !Postgres() {
-		m, err := engine.OpenSQLiteMetaStore(filepath.Join(t.TempDir(), "meta.sqlite"))
+		m, err := engine.OpenSQLiteMetaStore(filepath.Join(storeDir(t), "meta.sqlite"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -51,7 +69,7 @@ func OpenEngine(t testing.TB) EngineStore {
 func OpenEnginePair(t testing.TB) (EngineStore, EngineStore) {
 	t.Helper()
 	if !Postgres() {
-		name := filepath.Join(t.TempDir(), "meta.sqlite")
+		name := filepath.Join(storeDir(t), "meta.sqlite")
 		a, err := engine.OpenSQLiteMetaStore(name)
 		if err != nil {
 			t.Fatal(err)

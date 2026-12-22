@@ -1,6 +1,7 @@
 package maintenance
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	ds "github.com/pnegahdar/drivesync/internal/engine"
+	"github.com/pnegahdar/drivesync/internal/testkit"
 )
 
 func randomHex(i int) string { return fmt.Sprintf("%032x", 1<<40+i) }
@@ -48,11 +50,73 @@ func TestGarbageBacklogDrainIsQuadraticAndHoldsWriter(t *testing.T) {
 	if large.perItem() > small.perItem()*2 {
 		t.Errorf("GC time per item grew with backlog: %v at %d rows vs %v at %d", small.perItem(), small.n, large.perItem(), large.n)
 	}
-	// One page is a few hundred rows. A hold that grows with the whole backlog
-	// is far above this; slow runners still have to stay under it.
-	const hold = 200 * time.Millisecond
-	if held.worst > hold {
+	// The writer is held for one page. 256 rows is too many for SQLite's one
+	// writer on a slow machine.
+	page := 128
+	if testkit.Postgres() {
+		page = 256
+	}
+	if got := largestPage(t, 1000); got == 0 || got > page {
+		t.Errorf("GC deleted %d rows in one transaction, want at most %d", got, page)
+	}
+	// A write that waits out the whole drain waits for most of it. A slow
+	// machine alone can pass the fixed part, not that share.
+	if held.worst > max(200*time.Millisecond, held.took/8) {
 		t.Errorf("GC cleanup held the writer: victim waited %v", held.worst)
+	}
+}
+
+// pageBlobs records the most blobs deleted while their rows still counted as
+// garbage: the rows one transaction then removes.
+type pageBlobs struct {
+	ds.BlobStore
+	rows    func() int64
+	seeded  int64
+	deleted int64
+	most    int64
+}
+
+func (b *pageBlobs) Delete(ctx context.Context, folder, id string) error {
+	b.deleted++
+	b.most = max(b.most, b.deleted-(b.seeded-b.rows()))
+	return b.BlobStore.Delete(ctx, folder, id)
+}
+
+func largestPage(t *testing.T, g int) int {
+	t.Helper()
+	m := testkit.OpenEngine(t)
+	blobs := &pageBlobs{BlobStore: ds.NewMemoryBlobStore(), seeded: int64(g)}
+	s := ds.NewServer(m, blobs)
+	ev := s.Client(eve)
+	ef, _ := mkFolder(t, ev, ds.Limits{})
+	seedGarbage(t, m, ef.ID, g)
+	blobs.rows = func() int64 {
+		f, e := ev.GetFolder(bg, ef.ID)
+		if e != nil {
+			t.Error(e)
+		}
+		return f.Usage.GarbageRows
+	}
+	if _, _, e := drain(s, ev, ef.ID, int64(g)); e != nil {
+		t.Fatal(e)
+	}
+	if blobs.deleted != int64(g) {
+		t.Errorf("deleted %d blobs, want %d", blobs.deleted, g)
+	}
+	return int(blobs.most)
+}
+
+// seedGarbage leaves the state of eve deleting a folder of g files.
+func seedGarbage(t *testing.T, m testkit.EngineStore, folder string, g int) {
+	t.Helper()
+	if e := m.Transaction(bg, func(md *ds.Metadata) error {
+		for i := 0; i < g; i++ {
+			id := randomHex(i)
+			md.Garbage[folder+"/"+id] = ds.Garbage{FolderID: folder, BlobID: id, Owner: eve, Size: 300}
+		}
+		return nil
+	}); e != nil {
+		t.Fatal(e)
 	}
 }
 
@@ -61,16 +125,7 @@ func measureDrain(t *testing.T, g int, compete bool) drainResult {
 	s, m, _ := newServer(t)
 	ev := s.Client(eve)
 	ef, _ := mkFolder(t, ev, ds.Limits{})
-	// State equivalent to eve deleting a folder of g files (seeded directly).
-	if e := m.Transaction(bg, func(md *ds.Metadata) error {
-		for i := 0; i < g; i++ {
-			id := randomHex(i)
-			md.Garbage[ef.ID+"/"+id] = ds.Garbage{FolderID: ef.ID, BlobID: id, Owner: eve, Size: 300}
-		}
-		return nil
-	}); e != nil {
-		t.Fatal(e)
-	}
+	seedGarbage(t, m, ef.ID, g)
 	var worst time.Duration
 	if compete {
 		al := s.Client(alice)
