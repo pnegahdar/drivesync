@@ -33,10 +33,25 @@ type testStore interface {
 
 func postgresMode() bool { return os.Getenv("DRIVESYNC_STORE") == "postgres" }
 
+// openTestSQLite skips the disk flush on each commit. A shared runner's disk can
+// stall longer than the 5 s an upload's acknowledgement gets, and no test cuts
+// the power: a killed process keeps what it committed either way.
+func openTestSQLite(name string) (*SQLiteMetaStore, error) {
+	m, err := OpenSQLiteMetaStore(name)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = m.db.Exec("PRAGMA synchronous=OFF"); err != nil {
+		m.Close()
+		return nil, err
+	}
+	return m, nil
+}
+
 func openMeta(t testing.TB) testStore {
 	t.Helper()
 	if !postgresMode() {
-		m, err := OpenSQLiteMetaStore(filepath.Join(t.TempDir(), "meta.sqlite"))
+		m, err := openTestSQLite(filepath.Join(t.TempDir(), "meta.sqlite"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -60,11 +75,11 @@ func openMetaPair(t testing.TB) (testStore, testStore) {
 	t.Helper()
 	if !postgresMode() {
 		name := filepath.Join(t.TempDir(), "meta.sqlite")
-		a, err := OpenSQLiteMetaStore(name)
+		a, err := openTestSQLite(name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		b, err := OpenSQLiteMetaStore(name)
+		b, err := openTestSQLite(name)
 		if err != nil {
 			a.Close()
 			t.Fatal(err)

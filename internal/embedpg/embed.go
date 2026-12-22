@@ -109,6 +109,8 @@ func start() (*sql.DB, error) {
 	}()
 	var last error
 	for try := 0; try < 5; try++ {
+		// A download refused once is usually served a few seconds later.
+		time.Sleep(time.Duration(try) * 2 * time.Second)
 		port, err := freePort()
 		if err != nil {
 			return nil, err

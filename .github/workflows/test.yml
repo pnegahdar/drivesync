@@ -25,6 +25,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: actions/cache@v4
+        if: matrix.store == 'postgres'
+        with:
+          path: ~/.cache/drivesync-embedpg
+          key: embedpg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/embedpg/embed.go') }}
       - run: .github/engine-part.sh ${{ matrix.part }} 3 -race -count=1 -timeout=900s
       - run: CGO_ENABLED=0 .github/engine-part.sh ${{ matrix.part }} 3 -count=1 -timeout=900s
   test:
@@ -50,6 +55,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: actions/cache@v4
+        if: matrix.store == 'postgres'
+        with:
+          path: ~/.cache/drivesync-embedpg
+          key: embedpg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/embedpg/embed.go') }}
       - name: Every package but the engine
         shell: bash # with pipefail
         run: |
