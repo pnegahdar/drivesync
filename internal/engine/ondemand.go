@@ -29,14 +29,26 @@ type FetchResult struct {
 	Failed    []Rejection
 }
 
-// Entries lists tracked paths matching patterns: an exact path, a folder (its
-// whole subtree), or a glob with * ? [] and **. No patterns lists everything.
-// Results are sorted by path.
-func normalizePatterns(patterns []string) ([]string, error) {
-	out := make([]string, len(patterns))
+type entryPattern struct {
+	text string
+	glob []string
+}
+
+type entryPatterns []entryPattern
+
+func prepareEntryPattern(p string) entryPattern {
+	pattern := entryPattern{text: p}
+	if strings.ContainsAny(p, "*?[\\") {
+		pattern.glob = strings.Split(p, "/")
+	}
+	return pattern
+}
+
+func normalizePatterns(patterns []string) (entryPatterns, error) {
+	out := make(entryPatterns, len(patterns))
 	for i, raw := range patterns {
 		if raw == "." || raw == "./" {
-			out[i] = "."
+			out[i].text = "."
 			continue
 		}
 		p := strings.TrimSuffix(strings.TrimPrefix(raw, "./"), "/")
@@ -50,24 +62,46 @@ func normalizePatterns(patterns []string) ([]string, error) {
 		if _, e := NormalizePath(check); e != nil {
 			return nil, e
 		}
-		out[i] = p
+		out[i] = prepareEntryPattern(p)
 	}
 	return out, nil
 }
-func entryMatches(p, pattern string) bool {
-	return pattern == "." || p == pattern || strings.HasPrefix(p, pattern+"/") || globPath(strings.Split(pattern, "/"), strings.Split(p, "/"))
+
+// Keep the unfiltered scan cheap by letting the caller inline the empty check.
+func (patterns entryPatterns) selects(name string, matched []bool) bool {
+	return len(patterns) == 0 || patterns.matches(name, matched)
 }
-func matchesAny(p string, patterns []string) bool {
-	if len(patterns) == 0 {
-		return true
-	}
-	for _, pattern := range patterns {
-		if entryMatches(p, pattern) {
-			return true
+
+// Entries needs only the first hit. Fetch also records every matching
+// pattern across entries, including duplicates and overlapping subtrees.
+func (patterns entryPatterns) matches(name string, matched []bool) bool {
+	var parts []string
+	selected := false
+	for i, pattern := range patterns {
+		// Even a glob can be a literal file or directory name.
+		p := pattern.text
+		hit := p == "." || name == p ||
+			(len(name) > len(p) && name[len(p)] == '/' && strings.HasPrefix(name, p))
+		if !hit && pattern.glob != nil {
+			if parts == nil {
+				parts = strings.Split(name, "/")
+			}
+			hit = globPath(pattern.glob, parts)
+		}
+		if hit {
+			if matched == nil {
+				return true
+			}
+			matched[i] = true
+			selected = true
 		}
 	}
-	return false
+	return selected
 }
+
+// Entries lists tracked paths matching patterns: an exact path, a folder (its
+// whole subtree), or a glob with * ? [] and **. No patterns lists everything.
+// Results are sorted by path.
 func (r *Replica) Entries(patterns ...string) ([]Entry, error) {
 	normalized, e := normalizePatterns(patterns)
 	if e != nil {
@@ -80,7 +114,7 @@ func (r *Replica) Entries(patterns ...string) ([]Entry, error) {
 	}
 	out := []Entry{}
 	for _, i := range r.index {
-		if i.Deleted || !matchesAny(i.Path, normalized) {
+		if i.Deleted || !normalized.selects(i.Path, nil) {
 			continue
 		}
 		size := i.Size
@@ -151,15 +185,7 @@ func (r *Replica) Fetch(ctx context.Context, patterns ...string) (FetchResult, e
 			if e = ctx.Err(); e != nil {
 				break // The common cancellation path releases all claims already made.
 			}
-			if i.Deleted {
-				continue
-			}
-			for n, p := range normalized {
-				if entryMatches(i.Path, p) {
-					matched[n] = true
-				}
-			}
-			if !matchesAny(i.Path, normalized) {
+			if i.Deleted || !normalized.selects(i.Path, matched) {
 				continue
 			}
 			if i.Directory {

@@ -965,3 +965,81 @@ func TestDownloadURLsFolderAuthorization(t *testing.T) {
 		})
 	}
 }
+
+func TestEntryPatternsMatchReference(t *testing.T) {
+	// Compare both selection modes with the original per-pattern predicate.
+	// Include escapes here even though request validation rejects backslashes.
+	names := []string{"a", "a/b", "a/b/c", "ab", "abc", "[xy]", "[xy]/file", "x", "x/file",
+		"?/file", "*/file", "star*", "a[b]", "雪/é", "雪/e\u0301", "雪/📄.txt"}
+	for _, patterns := range [][]string{
+		nil, {"."}, {"a"}, {"a", "a/b", "a", "a/**", "missing", "missing"},
+		{"[xy]"}, {"[xy]/file"}, {"?"}, {"*"}, {"**/file"}, {"**/**/c", "a/*", "a/[bc]"},
+		{"雪/é", "雪/?", "雪/*.txt"}, {"star\\*", "a\\b", "a\\[b\\]", "\\?"},
+	} {
+		prepared := make(entryPatterns, len(patterns))
+		for i, p := range patterns {
+			prepared[i] = prepareEntryPattern(p)
+		}
+		for _, name := range names {
+			want := len(patterns) == 0
+			hits := make([]bool, len(patterns))
+			for i, p := range patterns {
+				hits[i] = p == "." || name == p || strings.HasPrefix(name, p+"/") ||
+					globPath(strings.Split(p, "/"), strings.Split(name, "/"))
+				want = want || hits[i]
+			}
+			got := make([]bool, len(patterns))
+			listed, selected := prepared.selects(name, nil), prepared.selects(name, got)
+			if listed != want || selected != want || !reflect.DeepEqual(got, hits) {
+				t.Fatalf("name %q patterns %q: listed=%t selected=%t hits=%v, want %t hits=%v", name, patterns, listed, selected, got, want, hits)
+			}
+		}
+	}
+}
+
+func TestFetchOverlappingPatterns(t *testing.T) {
+	s, _ := testServer(t)
+	c := &lazyCounter{Client: s.Client(owner)}
+	f, k := folderFor(t, c, Limits{})
+	for _, p := range []string{"[xy]/one", "x/two", "xy/out", "ignored"} {
+		putRemote(t, c, f, k, p, 0, []byte(p), 0600)
+	}
+	gone := putRemote(t, c, f, k, "gone", 0, []byte("gone"), 0600)
+	r := lazyReplica(t, c, f, k)
+	if e := r.Sync(syncCtx); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := c.Commit(syncCtx, f.ID, []Mutation{{PathID: gone.PathID, BaseVersion: gone.Version, Deleted: true}}); e != nil {
+		t.Fatal(e)
+	}
+	if e := r.Sync(syncCtx); e != nil {
+		t.Fatal(e)
+	}
+	if !r.index["gone"].Deleted {
+		t.Fatal("missing tombstone")
+	}
+	entries, e := r.Entries("./[xy]/", "[xy]/*", "gone")
+	if e != nil || len(entries) != 4 || entries[0].Path != "[xy]" || entries[1].Path != "[xy]/one" ||
+		entries[2].Path != "x" || entries[3].Path != "x/two" {
+		t.Fatalf("Entries: %+v, %v", entries, e)
+	}
+	for _, bad := range []string{"", "./.", "../up", "[", "star\\*", "a\\b", "a\\[b\\]", "\\?"} {
+		if _, e := r.Entries(".", bad); !errors.Is(e, ErrInvalid) {
+			t.Fatalf("Entries with %q: %v", bad, e)
+		}
+		if _, e := r.Fetch(syncCtx, ".", bad); !errors.Is(e, ErrInvalid) {
+			t.Fatalf("Fetch with %q: %v", bad, e)
+		}
+	}
+	r.opts.Ignore = []string{"ignored"}
+	patterns := []string{"./[xy]/", "./missing/", "**/one", "[xy]/*", "gone", "**/one", "ignored", "none*", "./missing/"}
+	got, e := r.Fetch(syncCtx, patterns...)
+	if e != nil || !reflect.DeepEqual(got.Fetched, []string{"[xy]/one", "x/two"}) ||
+		!reflect.DeepEqual(got.Unmatched, []string{"./missing/", "gone", "none*", "./missing/"}) ||
+		len(got.Failed) != 1 || got.Failed[0].Path != "ignored" || got.Failed[0].Reason != "path is ignored" ||
+		got.Present != 0 || got.Bytes != int64(len("[xy]/one")+len("x/two")) || c.downloads.Load() != 2 {
+		t.Fatalf("Fetch: %+v, %v, downloads=%d", got, e, c.downloads.Load())
+	}
+	assertPlaceholder(t, r, "xy/out")
+	assertPlaceholder(t, r, "ignored")
+}
