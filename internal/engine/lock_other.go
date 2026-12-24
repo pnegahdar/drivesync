@@ -7,7 +7,9 @@ import (
 	"os"
 )
 
-func lockState(path string) (*os.File, error) {
+type lockFile struct{ *os.File }
+
+func lockState(path string) (*lockFile, error) {
 	return nil, errors.New("replica file locking requires Linux or macOS")
 }
 
@@ -17,4 +19,4 @@ func attachmentAdmission(dir string) (func(), error) {
 	return nil, errors.New("replica locking requires Linux or macOS")
 }
 
-func flockExclusive(f *os.File) error { return nil }
+func lockExclusive(f *os.File) (*lockFile, error) { return &lockFile{f}, nil }

@@ -347,7 +347,7 @@ func samePersistentIdentity(a, b rootIdentity) bool {
 	return a == b
 }
 
-func lockExisting(name string) (*os.File, error) {
+func lockExisting(name string) (*lockFile, error) {
 	before, e := os.Lstat(name)
 	if e != nil || !before.Mode().IsRegular() {
 		return nil, ErrInvalid
@@ -356,16 +356,16 @@ func lockExisting(name string) (*os.File, error) {
 	if e != nil {
 		return nil, e
 	}
-	if e = flockExclusive(f); e != nil {
-		f.Close()
+	lock, e := lockExclusive(f)
+	if e != nil {
 		return nil, e
 	}
-	after, e := f.Stat()
+	after, e := lock.Stat()
 	if e != nil || !os.SameFile(before, after) {
-		f.Close()
+		lock.Close()
 		return nil, ErrInvalid
 	}
-	return f, nil
+	return lock, nil
 }
 
 // reopenSameRoot attaches the held replica to a root whose marker matches the
@@ -621,7 +621,7 @@ func (r *Replica) rebindRoot() error {
 	if e != nil {
 		return e
 	}
-	var lock *os.File
+	var lock *lockFile
 	if oldMarker == nil || !os.SameFile(oldMarker, newMarker) {
 		lock, e = lockState(marker)
 		if e != nil {

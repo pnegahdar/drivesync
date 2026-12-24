@@ -154,8 +154,8 @@ type Replica struct {
 	rootExact         bool
 	rootDev           uint64 // root's st_dev while root stays open; see holdRoot
 	db                *sql.DB
-	lock              *os.File
-	rootLock          *os.File
+	lock              *lockFile
+	rootLock          *lockFile
 	generation        uint64
 	missingDeferred   map[string]uint64
 	ignoreFingerprint string
